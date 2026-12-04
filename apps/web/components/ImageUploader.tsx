@@ -5,6 +5,8 @@ import { useRouter } from "next/navigation";
 
 const MAX_BYTES = 5 * 1024 * 1024;
 const ACCEPTED = ["image/jpeg", "image/png", "image/webp", "image/avif"];
+/** Only a server-confirmed `/media/<uuid>` URL can be addressed by Remove. */
+const SAVED_URL_PATTERN = /^\/media\/([0-9a-f-]{36})$/i;
 
 type Kind = "avatar" | "club_logo" | "club_cover" | "project_cover" | "event_cover";
 
@@ -20,6 +22,8 @@ interface Props {
   fallback?: React.ReactNode;
 }
 
+type Phase = "idle" | "upload" | "delete";
+
 /**
  * Uploads an image straight to object storage:
  *   1. ask the server to authorize the upload and presign a PUT,
@@ -27,15 +31,52 @@ interface Props {
  *   3. ask the server to verify and attach the result.
  * The preview switches immediately, but the saved URL only appears after
  * step 3 — a failed upload never leaves a broken image behind.
+ *
+ * Concurrency rules:
+ *   • Every accepted operation receives a monotonic generation token. A
+ *     continuation whose token is no longer current (a newer upload started,
+ *     or a delete took over) is stale and must never touch preview, error or
+ *     busy state — its late success/failure is dropped.
+ *   • Upload and delete are mutually exclusive: a delete in flight rejects new
+ *     uploads, and an upload in flight rejects deletes (the controls are
+ *     `disabled={busy}` as well, so this guard only backs raced/programmatic
+ *     activation).
+ *   • The URL returned by `/complete` is the only trusted saved address.
+ *     Failures roll the preview back to the saved address that existed before
+ *     the operation started (tracked in a ref), never to an optimistic blob
+ *     or another run's intermediate preview.
+ *   • Each upload run creates exactly one object URL and revokes that same URL
+ *     exactly once in its own `finally`; server URLs are never revoked.
  */
 export function ImageUploader({ kind, scopeId, currentUrl, label, hint, shape = "wide", fallback }: Props) {
   const inputId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
+  const router = useRouter();
+  // Always-current router handle so the (once-created) async closures call the
+  // latest router without re-creating the race state.
+  const routerRef = useRef(router);
+  routerRef.current = router;
+
+  // Last server-confirmed saved address. This is the rollback anchor and the
+  // target of Remove; it changes only on a successful complete or DELETE.
+  const [savedUrl, setSavedUrl] = useState<string | null>(currentUrl ?? null);
+  const savedUrlRef = useRef<string | null>(currentUrl ?? null);
+  // Monotonic generation: only the newest accepted operation may apply state.
+  const operationSeqRef = useRef(0);
+  // Which kind of operation currently owns the busy state (mutex).
+  const phaseRef = useRef<Phase>("idle");
+
   const [preview, setPreview] = useState<string | null>(currentUrl ?? null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
-  const router = useRouter();
+
+  const savedMediaId = savedUrl?.match(SAVED_URL_PATTERN)?.[1] ?? null;
+
+  function commitSavedUrl(url: string | null) {
+    savedUrlRef.current = url;
+    setSavedUrl(url);
+  }
 
   async function upload(file: File) {
     setError(null);
@@ -49,10 +90,26 @@ export function ImageUploader({ kind, scopeId, currentUrl, label, hint, shape = 
       return;
     }
 
-    const optimistic = URL.createObjectURL(file);
-    const previous = preview;
-    setPreview(optimistic);
+    // A removal owns the bus: starting an upload meanwhile would interleave
+    // two mutations of the same attachment. Ignore the request entirely.
+    if (phaseRef.current === "delete") return;
+
+    // A new upload supersedes every earlier unfinished upload (or delete that
+    // somehow reached this point): bump the generation so their continuations
+    // become stale. Re-entrant uploads while `phase === "upload"` are allowed
+    // precisely so the newest selection wins.
+    const runId = ++operationSeqRef.current;
+    phaseRef.current = "upload";
+    const isCurrentRun = () => operationSeqRef.current === runId;
+
+    const optimisticUrl = URL.createObjectURL(file);
+    // Trusted saved address before this run — the rollback baseline even when
+    // an earlier overlapping upload had already swapped the preview to a blob.
+    const savedBeforeRun = savedUrlRef.current;
+
+    setPreview(optimisticUrl);
     setBusy(true);
+
     try {
       const presignResponse = await fetch("/api/uploads", {
         method: "POST",
@@ -83,23 +140,48 @@ export function ImageUploader({ kind, scopeId, currentUrl, label, hint, shape = 
       if (!completeResponse.ok || !completed.url) {
         throw new Error(completed.error?.message ?? "The image could not be verified.");
       }
+
+      // Superseded by a newer operation: its late success must not rewrite the
+      // preview, announcement or busy marker of the last valid operation.
+      if (!isCurrentRun()) return;
+
+      // `completed.url` from the complete endpoint is the only trusted saved
+      // address; the optimistic blob and any guessed path are never saved.
+      commitSavedUrl(completed.url);
       setPreview(completed.url);
       setMessage("Image saved.");
-      router.refresh();
+      routerRef.current.refresh();
     } catch (cause) {
-      setPreview(previous);
+      // A stale run's late failure is dropped just like its late success.
+      if (!isCurrentRun()) return;
+      // Roll back to the saved address from before this run, not the optimistic
+      // intermediate preview (which may itself have been superseded).
+      setPreview(savedBeforeRun);
       setError(cause instanceof Error ? cause.message : "The upload failed.");
     } finally {
-      URL.revokeObjectURL(optimistic);
-      setBusy(false);
+      // Release only this run's own temporary URL, exactly once.
+      URL.revokeObjectURL(optimisticUrl);
       if (inputRef.current) inputRef.current.value = "";
+      if (isCurrentRun()) {
+        phaseRef.current = "idle";
+        setBusy(false);
+      }
     }
   }
 
-  const mediaId = preview?.match(/^\/media\/([0-9a-f-]{36})$/i)?.[1] ?? null;
-
   async function remove() {
+    const targetUrl = savedUrlRef.current;
+    const mediaId = targetUrl?.match(SAVED_URL_PATTERN)?.[1] ?? null;
     if (!mediaId) return;
+    // An upload in flight owns the bus; removal is not allowed until it settles.
+    // The button is `disabled={busy}` in the UI; this guards raced activation.
+    if (phaseRef.current !== "idle") return;
+
+    const runId = ++operationSeqRef.current;
+    phaseRef.current = "delete";
+    const isCurrentRun = () => operationSeqRef.current === runId;
+    const savedBeforeRun = savedUrlRef.current;
+
     setBusy(true);
     setError(null);
     setMessage(null);
@@ -109,13 +191,21 @@ export function ImageUploader({ kind, scopeId, currentUrl, label, hint, shape = 
         const body = (await response.json().catch(() => ({}))) as { error?: { message?: string } };
         throw new Error(body.error?.message ?? "The image could not be removed.");
       }
+      if (!isCurrentRun()) return;
+      commitSavedUrl(null);
       setPreview(null);
       setMessage("Image removed.");
-      router.refresh();
+      routerRef.current.refresh();
     } catch (cause) {
+      if (!isCurrentRun()) return;
+      // Removal failed: keep the original saved image and surface the error.
+      setPreview(savedBeforeRun);
       setError(cause instanceof Error ? cause.message : "The image could not be removed.");
     } finally {
-      setBusy(false);
+      if (isCurrentRun()) {
+        phaseRef.current = "idle";
+        setBusy(false);
+      }
     }
   }
 
@@ -152,7 +242,7 @@ export function ImageUploader({ kind, scopeId, currentUrl, label, hint, shape = 
             }}
             aria-describedby={`${inputId}-status`}
           />
-          {mediaId ? (
+          {savedMediaId ? (
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => void remove()} disabled={busy}>
               Remove
             </button>

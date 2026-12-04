@@ -1,0 +1,66 @@
+{
+  "name": "@next-federation/core",
+  "version": "0.5.0",
+  "description": "Host configuration, island fetching and identity tokens for next-federation, independent of any framework.",
+  "license": "MIT",
+  "author": "tariqule",
+  "homepage": "https://next-federation-docs.vercel.app/docs/api/core",
+  "bugs": "https://github.com/tariqule/next-federation/issues",
+  "keywords": [
+    "nextjs",
+    "next.js",
+    "micro-frontends",
+    "microfrontends",
+    "module-federation",
+    "react-server-components",
+    "rsc",
+    "app-router",
+    "islands",
+    "federation-config",
+    "identity",
+    "jwt"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tariqule/next-federation.git",
+    "directory": "packages/core"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./identity": {
+      "types": "./dist/identity/index.d.ts",
+      "default": "./dist/identity/index.js"
+    },
+    "./components": {
+      "types": "./dist/components.d.ts",
+      "default": "./dist/components.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "node": ">=20.9"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@next-federation/protocol": "workspace:*",
+    "@next-federation/sdk": "workspace:*",
+    "jose": "^6.2.17"
+  },
+  "scripts": {
+    "build": "tsdown"
+  }
+}

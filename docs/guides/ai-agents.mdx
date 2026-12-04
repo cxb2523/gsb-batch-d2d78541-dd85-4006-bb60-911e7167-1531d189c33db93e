@@ -1,0 +1,53 @@
+---
+title: 'Use next-federation with AI Agents'
+description: Give GitHub Copilot, Claude Code, Codex and Cursor the library's rules, docs for your release, an MCP server and a project check, with one command.
+---
+
+Coding agents know general Next.js well, but not next-federation's rules, and a wrong fix here can run unverified code or ship hidden pages. Set them up once per project.
+
+## Set up a project
+
+```sh
+npx -p @next-federation/agents nf-agents init
+```
+
+This writes the `next-federation` skill to `.github/skills/`, `.claude/skills/` and `.agents/skills/`, adds a short block to `AGENTS.md`, and registers the MCP server in `.vscode/mcp.json` and `.mcp.json` (and `.cursor/mcp.json` when `.cursor/` exists). Commit these files, so everyone on the team gets the same setup.
+
+To keep the docs in step with the library, add the package as a dev dependency. It is released with every `@next-federation/*` version:
+
+```sh
+npm install -D @next-federation/agents
+npx -p @next-federation/agents nf-agents init
+```
+
+Run `nf-agents init` again after an upgrade. It replaces only what it wrote.
+
+## What agents get
+
+- **A skill.** The guardrails agents must keep, a reference for Next.js hosts, SPA hosts, components remotes and releases, and every `NF-xxx` code with its page. The most important rule: never turn off descriptor verification to make an error go away.
+- **Docs for your release.** The guides, error pages and API reference ship inside the package, so an agent never reads docs for another version.
+- **An MCP server.** Tools to search and read those docs, explain an `NF-xxx` code, run `nf-doctor`, inspect a descriptor and check a build against host contracts.
+- **`nf-doctor`.** A check agents run after each change, and you can run in CI.
+
+## Check a project
+
+```sh
+npx -p @next-federation/agents nf-doctor
+```
+
+It exits with `1` on any error, so you can run it in CI next to your tests. Errors include a Next.js config without `withNextFederation`, a Pages Router `_document` without `inlineSuspenseBoundaries`, `@next-federation/*` packages on different versions, and a private signing key in a host, in a browser environment variable or in git. Warnings include `unsafe-dev`, plain http origins, an SPA descriptor fetch that skips the signature, and a components remote with no trust policy. `--json` prints machine-readable findings. The [package README](../../packages/agents/README.md#nf-doctor) lists every check.
+
+## Agents that browse
+
+The docs site serves [`/llms.txt`](https://next-federation-docs.vercel.app/llms.txt), an index of every page, and [`/llms-full.txt`](https://next-federation-docs.vercel.app/llms-full.txt), every page in one file. They follow the latest release; the package's docs follow yours.
+
+## Next steps
+
+<Cards>
+  <Card title="Remote components" href="remote-components/overview.mdx">
+    How hosts render client components from remotes.
+  </Card>
+  <Card title="Release a remote" href="remote-components/releasing.mdx">
+    Check, publish and roll back a build.
+  </Card>
+</Cards>

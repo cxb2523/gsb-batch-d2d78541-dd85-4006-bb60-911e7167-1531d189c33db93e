@@ -1,0 +1,13 @@
+{
+  "name": "island-remote-old-react",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node ../island-remote/node_modules/vite/bin/vite.js build"
+  },
+  "dependencies": {
+    "react": "19.2.9",
+    "react-dom": "19.2.9",
+    "react-server-dom-webpack": "19.2.9"
+  }
+}

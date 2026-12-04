@@ -1,0 +1,177 @@
+---
+title: 'Preload Result and Events'
+description: Check whether a remote component is ready before sending HTML, how refused builds render, and which events fire.
+---
+
+Decide a response's cache header from a typed preload result, and observe each load, refusal and fallback as an event.
+
+## Wait for a component to be ready
+
+`Cart.preload(descriptor)` is unchanged. `Cart.preload(descriptor, { timeoutMs })` resolves a `PreloadResult` and never rejects. Every entry's `preloadRemoteComponent` takes the same options. It is not callable from an App Router Server Component, because the entry is a client module. Use `getServerSideProps` ([Pages Router](host-configuration.mdx#decide-the-cache-header-before-sending-html)) to decide a cache header before the HTML.
+
+| `state`         | Meaning                                                                                                                   | Renders                                |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| `ready`         | The server loaded the module and its default export, not every browser file ([security](security.mdx#refused-builds)).    | Eligible for server rendering.         |
+| `browser-only`  | Policy permits the browser (an unsigned build, `NF-028`) and the server will not render it (`NF-030`).                    | `fallback`, then the browser.          |
+| `refused`       | Integrity or verification failed (`NF-027`, `NF-028` nested), a shared module (`NF-036`), or a missing expose (`NF-043`). | `errorFallback`, also after hydration. |
+| `failed`        | A transient server load failure (`NF-029`). The server retries after the cooldown.                                        | `fallback`, then the browser retries.  |
+| `timeout`       | This caller stopped waiting. The shared load continues.                                                                   | Your choice: omit, or `browserOnly`.   |
+| `no-descriptor` | The descriptor was `null`.                                                                                                | `fallback`.                            |
+
+`ms` is this caller's wait, and `code` accompanies `browser-only`, `refused` and `failed`. `timeoutMs` bounds only this caller. A `timeoutMs` above the runtime's load timeout yields `failed` (`NF-029`), and a later preload in the cooldown replays `failed`. In the browser, only `ready`, `refused` (a build the server refused, or `NF-036`), `failed`, `timeout` and `no-descriptor` arise. A `timeoutMs` of `Infinity` waits for the load.
+
+`<Cart descriptor={d} browserOnly />` skips the server load: the server renders `fallback` and the browser loads. It never overrides a refusal, and the remote does not receive it. It is not a general fallback: use it for a `timeout` only when policy permits.
+
+### Keep server-rendered components visible without JavaScript
+
+Each remote component renders inside its own Suspense boundary. With React 19.2 and later, the Pages Router can send a finished boundary in a hidden `<div>`, with an inline script that moves it into place. React does this when the boundary's HTML is over 500 bytes and the page exceeds its 12,800-byte `progressiveChunkSize`. The component is server-rendered and its HTML is in the response, but visitors and crawlers without JavaScript see its `fallback` instead, even after `ready`.
+
+The Pages Router doesn't stream, so holding content back gains nothing there. There are three ways to keep the component in place.
+
+**Move held-back content into place in `_document`.** `inlineSuspenseBoundaries` from `@next-federation/next/pages/server` does on the server what React's reveal script does in the browser. The page shows without JavaScript, skips React's reveal delay of up to 300 ms, and hydrates as before. If the HTML has anything it doesn't recognize, it returns it unchanged. On React 19.2 and later, `withNextFederation` fails the build with [`NF-044`](../../errors/pages-document-not-inlining.md) when a host imports `@next-federation/next/pages/components` and its `_document` doesn't call the helper.
+
+```tsx title="pages/_document.tsx"
+import Document from 'next/document'
+import type { DocumentContext, DocumentInitialProps } from 'next/document'
+import { inlineSuspenseBoundaries } from '@next-federation/next/pages/server'
+
+export default class MyDocument extends Document {
+  static override async getInitialProps(
+    ctx: DocumentContext
+  ): Promise<DocumentInitialProps> {
+    const initial = await Document.getInitialProps(ctx)
+    return { ...initial, html: inlineSuspenseBoundaries(initial.html) }
+  }
+}
+```
+
+**Patch Next.js.** [vercel/next.js#98690](https://github.com/vercel/next.js/pull/98690) renders the Pages Router with `progressiveChunkSize: Infinity`, so React keeps finished content inline ([#91806](https://github.com/vercel/next.js/issues/91806)). Until your Next.js release includes it, apply the same change to your installed `next`. This was tested with Next.js 16.4.6, in `next dev` and `next start`, with Turbopack and webpack.
+
+- On Next.js 16.4.6 with pnpm, copy [`next@16.4.6.patch`](https://github.com/tariqule/next-federation/blob/main/docs/patches/next@16.4.6.patch) to `patches/`, add `"pnpm": { "patchedDependencies": { "next@16.4.6": "patches/next@16.4.6.patch" } }` to your `package.json`, and run `pnpm install`.
+- On another version, save this script as `apply-next-98690.mjs`:
+
+  ```js
+  // Applies vercel/next.js#98690 to an installed `next`: the Pages Router renders
+  // with `progressiveChunkSize: Infinity`, so React keeps finished Suspense
+  // content inline instead of in a hidden <div> revealed by a script.
+  // Usage: node apply-next-98690.mjs <path to the next package>
+  import { readFileSync, writeFileSync } from 'node:fs'
+  import { join } from 'node:path'
+
+  const dir = process.argv[2]
+  if (!dir)
+    throw new Error('usage: node apply-next-98690.mjs <next package dir>')
+
+  const FILES = [
+    'dist/server/render.js',
+    'dist/compiled/next-server/pages.runtime.dev.js',
+    'dist/compiled/next-server/pages.runtime.prod.js',
+    'dist/compiled/next-server/pages-turbo.runtime.dev.js',
+    'dist/compiled/next-server/pages-turbo.runtime.prod.js',
+  ]
+  const OPTION = 'progressiveChunkSize:1/0'
+  // renderToInitialFizzStream({ ReactDOMServer, element }): the page render.
+  const SHELL =
+    /(ReactDOMServer:\s*[\w$.]+(?:\(\))?,\s*element:\s*[\w$]+)(\s*\})/g
+  // renderToString(element): the _document and error renders.
+  const HELPER = /(\.renderToReadableStream\()([\w$]+)(\);)/g
+
+  for (const file of FILES) {
+    const path = join(dir, file)
+    const source = readFileSync(path, 'utf8')
+    if (source.includes(OPTION)) {
+      console.log(`already patched: ${file}`)
+      continue
+    }
+    let shells = 0
+    const patched = source
+      .replace(SHELL, (_, call, end) => {
+        shells++
+        return `${call},streamOptions:{${OPTION}}${end}`
+      })
+      .replace(
+        HELPER,
+        (_, open, element, close) => `${open}${element},{${OPTION}}${close}`
+      )
+    if (shells !== 1) {
+      throw new Error(
+        `${file}: expected 1 Pages render call, found ${shells}. Is this Next 16?`
+      )
+    }
+    writeFileSync(path, patched)
+    console.log(`patched: ${file}`)
+  }
+  ```
+
+  Then run `pnpm patch next`, run `node apply-next-98690.mjs <folder printed by pnpm patch>`, and run `pnpm patch-commit <same folder>`. With npm or Yarn, run `node apply-next-98690.mjs node_modules/next`, then `npx patch-package next`.
+
+The script stops if a file doesn't match. Run it again after each Next.js upgrade, and remove the patch once your release includes the fix.
+
+**Use a host-rendered fallback.** Give the component a `fallback` the host renders from its own data, such as plain navigation links. Visitors without JavaScript see that fallback instead of the remote's own HTML.
+
+## Listen to component events
+
+Event names and fields are unchanged: `component:load`, `component:error` and `component:descriptor`. Component events gain optional `phase` (`descriptor`, `load` or `render`) and `outcome`. `ms` is meaningful for the `load` and `descriptor` phases, and render-phase errors send `0`.
+
+- **`component:fallback`** has a `reason` (`refused`, `browser-only`, `failed` or `render-error`). It fires only for a degraded render, never for the loading placeholder. An error and its fallback are two signals for one incident.
+- **A server `browser-only` fallback** followed by a browser `component:load` is expected for an unsigned build.
+- **Delivery:** the browser dispatches `nf:component` on `document`. The server calls the `onEvent` of the federation that resolved the descriptor, never by remote name, and nothing reaches the browser. A remount or dev StrictMode can repeat browser `refused` events.
+- **Shared builds:** when two federations share a cached build, only the first gets the `load` event. Render events, including fallback, reach each.
+- **Other processes:** events for descriptors cached by another process are not routed (they are still logged).
+- **Exhaustive handlers** without a `default` branch need a `component:fallback` case. The core `FederationEvent` also gains `component:load`.
+
+### Record outcomes against a budget
+
+`component:outcome` is the one event to forward to your metrics backend. Its fields are flat strings and numbers: `remote`, `buildId`, `expose`, `env`, `outcome`, `reason`, `code` and `ms`.
+
+| `outcome` | Fired when                                                                                                                                                                    |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ready`   | A preload with `timeoutMs` settled ready.                                                                                                                                     |
+| `recover` | The same, and the last outcome for this remote was not ready. Per process on a server, per page in a browser.                                                                 |
+| `timeout` | A preload with `timeoutMs` stopped waiting. The shared load continues, and a later ready preload reports `recover`.                                                           |
+| `refused` | A preload settled refused. `code` says why.                                                                                                                                   |
+| `omit`    | A strict descriptor failed (`reason` is `network`, `http`, `parse`, `unsigned` or `bad-signature`), or a preload settled `browser-only` or `failed` (`reason` is that state). |
+
+Only the strict descriptor and `preload(descriptor, { timeoutMs })` emit it, so call both to record each request. Alert when `omit` keeps arriving with no `recover`.
+
+```ts title="federation.ts"
+import newrelic from 'newrelic'
+
+export const federation = defineFederation({
+  // ...
+  onEvent(event) {
+    if (event.type !== 'component:outcome') return
+    const { type, ...attributes } = event
+    newrelic.recordCustomEvent('NextFederationOutcome', attributes)
+  },
+})
+```
+
+In a browser, listen for the same event on `document`:
+
+```ts
+document.addEventListener('nf:component', (e) => {
+  const event = (e as CustomEvent).detail
+  if (event.type === 'component:outcome') {
+    const { type, ...attributes } = event
+    window.newrelic?.addPageAction('NextFederationOutcome', attributes)
+  }
+})
+```
+
+## Next steps
+
+<Cards>
+  <Card
+    title="Configure the host"
+    href="host-configuration.mdx#decide-the-cache-header-before-sending-html"
+  >
+    The Pages Router pattern with `no-store`.
+  </Card>
+  <Card title="Integrity" href="security.mdx#refused-builds">
+    How a build is refused.
+  </Card>
+  <Card title="Reference" href="reference.mdx#runtime-behaviour">
+    Loading, retries and render errors.
+  </Card>
+</Cards>

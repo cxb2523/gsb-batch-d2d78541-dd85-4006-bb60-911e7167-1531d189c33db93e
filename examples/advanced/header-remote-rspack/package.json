@@ -1,0 +1,23 @@
+{
+  "name": "example-header-remote-rspack",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.ts",
+    "start": "nf-serve --dir dist --port 13404"
+  },
+  "devDependencies": {
+    "@module-federation/enhanced": "2.9.3",
+    "@next-federation/router": "workspace:*",
+    "@next-federation/server": "workspace:*",
+    "@rspack/core": "2.3.0",
+    "@types/node": "24.10.1",
+    "@types/react": "19.3.0",
+    "example-cart-context": "workspace:*",
+    "example-design-system": "workspace:*",
+    "example-session-context": "workspace:*",
+    "next": "16.4.6",
+    "react": "19.3.1",
+    "typescript": "6.0.3"
+  }
+}

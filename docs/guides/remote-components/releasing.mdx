@@ -1,0 +1,72 @@
+---
+title: 'Release a Remote'
+description: Check a components build against every host before its pointer moves, publish it in the right order, and roll back without a host deploy.
+---
+
+A components remote ships a new build by moving one pointer: its signed `/_nf/components.json`. Hosts follow it on their next uncached request, with no host deploy. That makes a bad build reach every host at once, so check it first and keep the way back open.
+
+## Publish each host's contract
+
+Each host build writes a `host-contract.json` that says which exposes it renders, which shared module versions it registers, and whether it renders on the server. Generate it in the host's build, from what that build actually installs, so it never drifts from the versions it registers.
+
+```sh title="Host build"
+nf-host-contract --host content --ssr \
+  --expose navigation:./Header \
+  --shared react --shared react-dom --shared @acme/ui \
+  --shared @acme/ui/atoms/Button \
+  --out host-contract.json
+```
+
+Each `--shared` reads the version of the installed package. For a module that isn't an installed package, pass `name@version`. List every module the host passes to `createRemoteComponent({ shared })`, plus `react` and `react-dom`.
+
+## Check the candidate build
+
+Run `nf-check-compat` in the remote's pipeline, after the build is published under `/b/<id>/` and before the pointer moves:
+
+```sh title="Remote release pipeline"
+nf-check-compat --descriptor https://nav.example.com/b/n42/nf-components.json \
+  --remote navigation \
+  --contract content.json --contract catalog.json \
+  --contract account.json --contract checkout.json \
+  --public-key navigation-public.jwk.json
+```
+
+It exits with `1`, and prints each problem, when:
+
+- The descriptor isn't signed, or its signature doesn't verify with the public key (a JWK or JWKS).
+- A host renders an expose the build doesn't list ([`NF-043`](../../errors/component-expose-missing.md)).
+- A shared module's range doesn't accept the version a host registers, or a host doesn't provide it ([`NF-036`](../../errors/component-shared-unavailable.md)). These are the same checks the runtime runs.
+- A host renders on the server and the build has no server code.
+
+A build that lists no React range is held to `^19.0.0`, as hosts hold it. To serve React 18 and 19 hosts, set the Vite plugin's `react` option to `'^18.3.0 || ^19.0.0'` (Rspack and webpack: the React shares' `requiredVersion`). The range is only a claim: run the remote's tests on the lowest React and shared versions any host provides.
+
+## Release in order
+
+1. **Choose the origin first.** Serve the remote from a dedicated asset origin, or from one the hosts already trust. Builds embed their origin in `base`, so moving it later means a rebuild.
+2. **Sign with the production key.** The private key stays with the signer. Hosts get only the public key.
+3. **Publish `/b/<id>/` first**, with `Cache-Control: public, max-age=31536000, immutable`.
+4. **Run `nf-check-compat`.** A failure stops the release.
+5. **Move the pointer** by replacing `/_nf/components.json` in one step. Serve it with `Cache-Control: no-store`.
+
+The CDN and any bot protection must answer the pointer and `/b/` assets directly. A challenge or a `401` there is an outage: strict hosts omit the remote.
+
+## Keep old builds
+
+An open tab keeps the build it loaded, sometimes for days, and cached HTML names a build too. Keep every build for at least 7 days after it stops being current, and never delete the current or previous pointer target. The runtime's `maxBuilds` limits builds per host process, not what your CDN keeps.
+
+## Roll back
+
+Move the pointer back to the previous signed build. Don't rebuild a host, and don't delete the newer build: tabs that loaded it still need its files. Fresh pages follow the pointer, and open pages keep what they loaded.
+
+Before production, try it on a lower environment: promote a compatible build, check that a deliberately incompatible one fails `nf-check-compat`, then roll back.
+
+## Next steps
+
+<Cards>
+  <Card title="Fail closed" href="strict-descriptor.mdx">
+    Omit the remote when its descriptor can't be verified.
+  </Card>
+  <Card title="Preload result and events" href="preload-and-events.mdx">
+    Record timeout, refusal, omit and recover.
+  </Card>
+</Cards>

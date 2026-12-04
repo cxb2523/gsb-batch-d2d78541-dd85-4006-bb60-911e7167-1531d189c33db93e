@@ -1,0 +1,83 @@
+---
+title: 'Fail Closed'
+description: Resolve a remote component's descriptor with the strict policy, which omits the remote instead of serving a stale or unsigned build.
+---
+
+By default, `getComponentDescriptor` keeps serving the last build it verified when a later fetch fails, and hands out an unsigned build for the browser to render. With `{ strict: true }` it returns a build only when this request fetched it (`no-store`) and the host verified it for server rendering. Anything else is a typed failure, and an event fires either way.
+
+## Turn it on for a remote
+
+Set `failClosed` once in the federation config, and every `getComponentDescriptor` call for that remote fails closed. A plain call returns `null` when the read fails or the build isn't verified, and the reason goes to `onEvent`. It reads the descriptor as a plain call does, cached for `components.revalidate` (or `no-store` with `dynamic: true`), so a static or ISR page stays static. A cache can hide an outage: without `cacheComponents`, the App Router's data cache keeps serving its last good descriptor while the remote is down. To fail closed on every request, use `dynamic: true` or `{ strict: true }`, which render per request.
+
+```ts title="federation.ts"
+remotes: {
+  navigation: {
+    origin: process.env.NAVIGATION_ORIGIN,
+    components: {
+      ssr: { publicKeys: [navigationPublicKey] },
+      failClosed: true,
+    },
+  },
+},
+```
+
+A call can still choose: `{ strict: true }` returns the typed result below, and `{ strict: false }` fails open for that call. To ride out a short outage of the descriptor endpoint, `failClosed: { reuseVerifiedSeconds: 30 }` keeps serving the build this process last verified after a network or HTTP failure, for at most 60 seconds. A parse or signature failure never reuses it, and the result says `reused: true`.
+
+## In the Pages Router
+
+Omit the remote and mark the response `no-store` when either step fails, so the next request tries again.
+
+```tsx title="pages/catalog.tsx"
+export const getServerSideProps: GetServerSideProps = async ({ res }) => {
+  const result = await getComponentDescriptor(federation, 'navigation', {
+    strict: true,
+  })
+  if (!result.ok) {
+    // result.reason: 'network' | 'http' | 'parse' | 'unsigned' | 'bad-signature'
+    res.setHeader('Cache-Control', 'no-store')
+    return { props: { navigation: null } }
+  }
+  const status = await Navigation.preload(result.descriptor, {
+    timeoutMs: 1500,
+  })
+  if (status.state !== 'ready') {
+    res.setHeader('Cache-Control', 'no-store')
+    return { props: { navigation: null } }
+  }
+  return { props: { navigation: result.descriptor } }
+}
+```
+
+## Failure reasons
+
+| `reason`        | `code`   | Meaning                                                                                                    |
+| --------------- | -------- | ---------------------------------------------------------------------------------------------------------- |
+| `network`       | `NF-029` | The request failed or timed out.                                                                           |
+| `http`          | `NF-029` | The remote answered an HTTP error (`status`).                                                              |
+| `parse`         | `NF-029` | The body is not a v1 descriptor, or is too large.                                                          |
+| `unsigned`      | `NF-042` | The build is not signed or pinned for this host, or the host cannot render it on the server.               |
+| `bad-signature` | `NF-027` | Verification failed (signature, digest, fields, build time), or the build is on another origin (`NF-005`). |
+
+On success, `component:descriptor` fires with `outcome: 'ready'`. On failure, `component:error` fires with `phase: 'descriptor'`, `outcome` (`refused` or `failed`), `reason`, `code` and `ms`. The App Router entry takes `{ strict: true }` too, and its fetch makes the route render per request.
+
+## In an SPA
+
+An SPA calls `fetchStrictComponentDescriptor(federation, remote)` from `@next-federation/core/components`. It returns the same result and fires the same events. It verifies the signature with the host's `components.ssr.publicKeys`, built into the app, before anything loads. A browser never runs server code, so a signed browser-only build is accepted. A missing or bad signature is a failure.
+
+```ts title="main.tsx"
+import { fetchStrictComponentDescriptor } from '@next-federation/core/components'
+
+const result = await fetchStrictComponentDescriptor(federation, 'navigation')
+root.render(result.ok ? <Navigation descriptor={result.descriptor} /> : null)
+```
+
+## Next steps
+
+<Cards>
+  <Card title="Configure the host" href="host-configuration.mdx">
+    Render remote components in each router.
+  </Card>
+  <Card title="Preload result and events" href="preload-and-events.mdx">
+    Record each outcome against your budget.
+  </Card>
+</Cards>

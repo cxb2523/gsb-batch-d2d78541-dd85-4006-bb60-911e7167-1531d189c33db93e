@@ -1,0 +1,58 @@
+{
+  "name": "@next-federation/agents",
+  "version": "0.5.0",
+  "description": "AI agent setup for next-federation: a skill, version-matched docs, an MCP server and nf-doctor, installed into a project with one command.",
+  "license": "MIT",
+  "author": "tariqule",
+  "homepage": "https://next-federation-docs.vercel.app/docs/api/agents",
+  "bugs": "https://github.com/tariqule/next-federation/issues",
+  "keywords": [
+    "nextjs",
+    "micro-frontends",
+    "module-federation",
+    "ai-agents",
+    "agent-skills",
+    "mcp",
+    "copilot",
+    "claude"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tariqule/next-federation.git",
+    "directory": "packages/agents"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "node": ">=20.9"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsdown && node scripts/copy-assets.mjs"
+  },
+  "dependencies": {
+    "@next-federation/protocol": "workspace:*",
+    "@next-federation/sdk": "workspace:*",
+    "@next-federation/server": "workspace:*"
+  },
+  "bin": {
+    "nf-agents": "./dist/cli.js",
+    "nf-doctor": "./dist/doctor-cli.js"
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "files": [],
+  "references": [
+    {
+      "path": "./tsconfig.tools.json"
+    },
+    {
+      "path": "./packages/sdk"
+    },
+    {
+      "path": "./packages/protocol"
+    },
+    {
+      "path": "./packages/core"
+    },
+    {
+      "path": "./packages/react"
+    },
+    {
+      "path": "./packages/server"
+    },
+    {
+      "path": "./packages/agents"
+    },
+    {
+      "path": "./packages/island"
+    },
+    {
+      "path": "./packages/router"
+    },
+    {
+      "path": "./packages/vite"
+    },
+    {
+      "path": "./packages/next"
+    }
+  ]
+}

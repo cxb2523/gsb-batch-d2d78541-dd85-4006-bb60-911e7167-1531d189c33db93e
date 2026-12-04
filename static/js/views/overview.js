@@ -23,10 +23,25 @@ var _ovMetData     = _ov.metData;
 var _geoCache      = _ov.geoCache;
 var _geoQueue      = _ov.geoQueue;
 
+/* Geocode scheduling state (added to persistent module state so a view
+   reload keeps the queue/cache alive, exactly like the rest of _ov). */
+var _geoPendingKeys  = _ov.geoPendingKeys  || (_ov.geoPendingKeys  = {});  // lat,lon key → queued/in-flight item
+var _geoPendingNodes = _ov.geoPendingNodes || (_ov.geoPendingNodes = {});  // nodeId → queued/in-flight item
+var _geoAbort        = _ov.geoAbort        || (_ov.geoAbort        = {});  // lat,lon key → AbortController
+if (typeof _ov.geoEpoch !== 'number') _ov.geoEpoch = 0;
+if (_ov.geoRateLimited == null)      _ov.geoRateLimited = false;
+if (_ov.geoRateLimitNotified == null) _ov.geoRateLimitNotified = false;
+if (!_ov.geoSlot)                    _ov.geoSlot = null;
+if (!_ov.geoInFlight)                _ov.geoInFlight = {};   // key → Promise
+if (!_ov.geoPumpScheduled)           _ov.geoPumpScheduled = false;
+if (!_ov.geoPumpTimer)             _ov.geoPumpTimer = null;
+
+/* Request dispatch timer lives on persistent state (not a closure) so a view
+   reload reuses it instead of leaving an orphan timer from the old script. */
+var GEO_STAGGER_MS = 350;
+
 function _ovMetricsChart()   { return _ov.metricsChart; }
 function _setMetricsChart(c) { _ov.metricsChart = c; }
-function _geoIsRunning()     { return _ov.geoRunning; }
-function _setGeoRunning(v)   { _ov.geoRunning = v; }
 function _pushSpark(nodeId, val) {
     if (val == null) return;
     if (!_ovSparks[nodeId]) _ovSparks[nodeId] = [];
@@ -346,20 +361,32 @@ function _ovPopulateHWFilter() {
 
 /* ── Geocoding — backend proxy + persistent JSON cache ─────────────────
  * Flow:
- *  1. On init: fetch /api/geocode-cache to pre-populate cache
- *  2. Per node: if cache hit → update card immediately
- *  3. Cache miss: queue request to /api/geocode?lat=X&lon=Y (backend proxy)
- *  4. Backend calls Nominatim at ≤1 req/s, caches to data/geocode_cache.json
- *  5. 429 or error → mark as unavailable, don't retry this session
+ *  1. On first render: fetch /api/geocode-cache to pre-populate cache
+ *  2. Per node: if cache hit → update card immediately (never "Resolving")
+ *  3. Cache miss: queue ONE request per lat,lon key (3 d.p.) to
+ *     /api/geocode?lat=X&lon=Y (backend proxy, unchanged contract)
+ *  4. Responses update only cards that still belong to the active slot and
+ *     are still attached to the current grid page; stale/removed cards are
+ *     never written to.
+ *  5. Slot switch bumps an epoch: node-level cache, in-flight requests and
+ *     the queue are all dropped so results can't leak across slots.
+ *  6. rate_limited → stop queueing for the rest of the session + visible toast.
  * ─────────────────────────────────────────────────────────────────────── */
 
 // _geoCache and _geoQueue aliased from window._ov above
 
+var GEO_CACHE_MAX = 500;
+
 /* Round to 3 d.p. (~111m precision) — accurate enough for road names,
-   tolerant of GPS drift between position updates */
+   tolerant of GPS drift between position updates. Keep the numeric round
+   for the request and the string form for the cache key. */
 function _geoKey(lat, lon) {
-    return Math.round(lat*1e3)/1e3 + ',' + Math.round(lon*1e3)/1e3;
+    return Math.round(Number(lat) * 1e3) / 1e3 + ',' + Math.round(Number(lon) * 1e3) / 1e3;
 }
+
+/* Current slot identity — all rendered geo state is scoped to this. */
+function _geoSlotId() { return window._activeSlotId || 'node_0'; }
+function _geoIsCurrentSlot(slot) { return slot === _geoSlotId() && slot === _ov.geoSlot; }
 
 /* Populate in-memory cache from the on-disk JSON file the backend maintains */
 async function _geoLoadDiskCache() {
@@ -371,112 +398,316 @@ async function _geoLoadDiskCache() {
         const data = await r.json();
         // data is { "lat,lon": { short, full, ... }, ... }
         Object.assign(_ov.latLonCache, data);
+        // Stamp each freshly-loaded entry so age-based eviction keeps the
+        // newest entries — the backend file carries no timestamps.
+        Object.keys(data || {}).forEach(k => {
+            if (k.charAt(0) === '_') return;                 // ignore any meta keys
+            const v = _ov.latLonCache[k];
+            if (v && typeof v === 'object' && v.ts == null) v.ts = Date.now();
+            else if (v && typeof v.data === 'object' && v.data && v.data.ts == null) v.data.ts = Date.now();
+        });
+        // A page may already be rendered with "Resolving..." when the disk
+        // cache lands — backfill cached results immediately.
+        if (window.meshState?.currentView === 'overview') _geoBackfillRenderedCards();
     } catch(e) { /* file missing on first run */ }
 }
 
-/* Lookup a nodeId against the lat/lon cache */
+/* Lookup a lat/lon key in the persistent cache */
 function _geoCacheHit(lat, lon) {
     const key = _geoKey(lat, lon);
-    return _ov.latLonCache[key] || null;
+    const hit = _ov.latLonCache[key];
+    return hit ? { ...hit, key } : null;
 }
 
-async function _geoFetch(nodeId, lat, lon) {
-    if (_geoCache[nodeId]) return;
-    _geoCache[nodeId] = { short:'Looking up...', full:'', ts: Date.now() };
-
-    const key = _geoKey(lat, lon);
-
-    // Check lat/lon disk cache first
-    if (_ov.latLonCache[key]) {
-        _geoCache[nodeId] = { ..._ov.latLonCache[key], ts: Date.now() };
-        _geoUpdateCard(nodeId);
-        return;
+/* Cap cache sizes to prevent unbounded growth.
+   Both maps keep the most recent entries (higher ts) and evict oldest first.
+   Entries without a timestamp are treated as oldest. */
+function _geoTrimCache() {
+    const geoKeys = Object.keys(_geoCache);
+    if (geoKeys.length > GEO_CACHE_MAX) {
+        geoKeys.sort((a,b) => (_geoCache[a].ts||0) - (_geoCache[b].ts||0))
+               .slice(0, geoKeys.length - GEO_CACHE_MAX)
+               .forEach(k => delete _geoCache[k]);
     }
-
-    try {
-        const r = await fetch('/api/geocode?lat=' + lat + '&lon=' + lon);
-        if (!r.ok) throw new Error('HTTP ' + r.status);
-        const d = await r.json();
-
-        if (d.error === 'rate_limited') {
-            _geoCache[nodeId] = { short: 'Rate limited', full: '', ts: Date.now() };
-            _geoUpdateCard(nodeId);
-            // Stop the entire queue — we're rate limited for this session
-            _geoQueue.length = 0;
-            _ov.geoRunning = false;
-            return;
-        }
-        if (d.error) {
-            _geoCache[nodeId] = { short: 'Location unavailable', full: '', ts: Date.now() };
-            _geoUpdateCard(nodeId);
-            return;
-        }
-
-        const result = { short: d.short || 'Unknown location', full: d.full || '' };
-        _geoCache[nodeId]     = { ...result, ts: Date.now() };
-        _ov.latLonCache[key]  = result;   // update in-memory lat/lon cache too
-    } catch(e) {
-        _geoCache[nodeId] = { short: 'Unavailable', full: '', ts: Date.now() };
+    const llKeys = Object.keys(_ov.latLonCache);
+    if (llKeys.length > GEO_CACHE_MAX) {
+        llKeys.sort((a,b) => (_ov.latLonCache[a].ts||0) - (_ov.latLonCache[b].ts||0))
+              .slice(0, llKeys.length - GEO_CACHE_MAX)
+              .forEach(k => delete _ov.latLonCache[k]);
     }
-    _geoUpdateCard(nodeId);
 }
 
-function _geoUpdateCard(nodeId) {
-    const locEl = document.querySelector('.ov-nc[data-node-id="' + nodeId + '"] .ov-nc-loc');
-    if (!locEl) return;
-    const geo = _geoCache[nodeId];
-    if (!geo) return;
+/* A card is "live" when it is the rendered card for that node on the current
+   page and it still carries the lat/lon the request was issued for. This is
+   the guard that stops late callbacks writing onto rebuilt/other-slot cards. */
+function _geoCardConnected(card) {
+    return (typeof card.isConnected === 'boolean') ? card.isConnected : true;
+}
+function _geoLiveCard(nodeId, key) {
+    if (!key) return null;
+    if (_geoSlotId() !== _ov.geoSlot) return null;
+    const grid = document.getElementById('ov-node-grid');
+    if (!grid) return null;
+    const cards = grid.querySelectorAll('.ov-nc[data-node-id]');
+    for (const card of cards) {
+        if (card.dataset.nodeId !== nodeId) continue;
+        if (!_geoCardConnected(card)) return null;
+        if (card.dataset.geoKey && card.dataset.geoKey !== key) return null;
+        return card.querySelector('.ov-nc-loc') || null;
+    }
+    return null;
+}
+
+/* Write a cache entry onto one location element. */
+function _geoApplyToLocEl(locEl, geo) {
+    if (!locEl || !geo) return false;
     const txtEl = locEl.querySelector('.ov-nc-loc-txt');
     const tipEl = locEl.querySelector('.ov-geo-tip');
     if (txtEl) txtEl.textContent = geo.short;
     if (tipEl) tipEl.textContent = geo.full || geo.short;
-    if (geo.short && geo.short !== 'Looking up...') locEl.classList.add('has-fix');
+    if (geo.short && geo.short !== 'Resolving location...') locEl.classList.add('has-fix');
+    return true;
+}
 
-    // Cap cache sizes to prevent unbounded growth
-    const GEO_MAX = 500;
-    const geoKeys = Object.keys(_geoCache);
-    if (geoKeys.length > GEO_MAX) {
-        geoKeys.sort((a,b) => (_geoCache[a].ts||0) - (_geoCache[b].ts||0))
-               .slice(0, geoKeys.length - GEO_MAX)
-               .forEach(k => delete _geoCache[k]);
+/* Write a cache entry onto the live card only (if any). */
+function _geoPaintCard(nodeId, key, geo) {
+    const locEl = _geoLiveCard(nodeId, key);
+    if (!locEl) return false;
+    return _geoApplyToLocEl(locEl, geo);
+}
+
+/* Write a result onto EVERY live card that resolved from the same 3dp
+   coordinate key. Two nodes sharing a coordinate share one request, so both
+   cards must receive that result when it lands. */
+function _geoPaintCardsByKey(key, geo) {
+    if (!key || !geo || _geoSlotId() !== _ov.geoSlot) return 0;
+    const grid = document.getElementById('ov-node-grid');
+    if (!grid) return 0;
+    let count = 0;
+    grid.querySelectorAll('.ov-nc[data-node-id]').forEach(card => {
+        if (card.dataset.geoKey !== key || !_geoCardConnected(card)) return;
+        const nodeId = card.dataset.nodeId;
+        _geoCache[nodeId] = { ...geo, ts: Date.now(), key };
+        const locEl = card.querySelector('.ov-nc-loc');
+        if (_geoApplyToLocEl(locEl, _geoCache[nodeId])) count++;
+    });
+    return count;
+}
+
+/* Backfill every visible card from the caches (used after full rebuild and
+   after the disk cache loads). Cached results show immediately. */
+function _geoBackfillRenderedCards() {
+    const grid = document.getElementById('ov-node-grid');
+    if (!grid) return;
+    grid.querySelectorAll('.ov-nc[data-node-id]').forEach(card => {
+        const nodeId = card.dataset.nodeId;
+        const key    = card.dataset.geoKey;
+        let geo = _geoCache[nodeId];
+        if (geo && key && geo.key && geo.key !== key) geo = null;   // node moved — key mismatch
+        if (!geo && key) {
+            const hit = _ov.latLonCache[key];
+            if (hit) {
+                geo = { ...hit, ts: Date.now(), key };
+                _geoCache[nodeId] = geo;
+            }
+        }
+        if (geo) {
+            const locEl = card.querySelector('.ov-nc-loc');
+            if (locEl) {
+                const txtEl = locEl.querySelector('.ov-nc-loc-txt');
+                const tipEl = locEl.querySelector('.ov-geo-tip');
+                if (txtEl) txtEl.textContent = geo.short;
+                if (tipEl) tipEl.textContent = geo.full || geo.short;
+                if (geo.short && geo.short !== 'Resolving location...') locEl.classList.add('has-fix');
+            }
+        }
+    });
+    _geoTrimCache();
+}
+
+/* Show one visible warning when the session becomes rate limited. */
+function _geoNotifyRateLimited() {
+    if (_ov.geoRateLimitNotified) return;
+    _ov.geoRateLimitNotified = true;
+    try { if (typeof window.triggerToast === 'function')
+        window.triggerToast('Geocoding rate limited — location lookups paused for this session', 'warn'); } catch(e) {}
+}
+
+/* Drop all node-level geo state, queue entries and in-flight requests.
+   Called on slot switch (and on explicit invalidation). Bumps the epoch so
+   any callback still in flight can recognise itself as stale. */
+function _geoInvalidateAll() {
+    _ov.geoEpoch = (_ov.geoEpoch || 0) + 1;
+    _geoQueue.length = 0;
+    if (_ov.geoPumpTimer != null) { clearTimeout(_ov.geoPumpTimer); _ov.geoPumpTimer = null; }
+    _ov.geoPumpScheduled = false;
+    Object.keys(_geoAbort).forEach(k => {
+        try { _geoAbort[k].abort(); } catch(e) {}
+        delete _geoAbort[k];
+    });
+    Object.keys(_geoPendingKeys).forEach(k => delete _geoPendingKeys[k]);
+    Object.keys(_geoPendingNodes).forEach(k => delete _geoPendingNodes[k]);
+    _ov.geoInFlight = {};
+    Object.keys(_geoCache).forEach(k => delete _geoCache[k]);
+    _ov.geoSlot = _geoSlotId();
+    // NOTE: geoRateLimited / geoRateLimitNotified deliberately survive a slot
+    // switch — the rate limit applies to this browser session, not one slot.
+}
+
+/* Called whenever a render runs. Makes sure the geo state belongs to the
+   slot currently displayed; a slot change wipes everything. */
+function _geoSyncSlot() {
+    const slot = _geoSlotId();
+    if (_ov.geoSlot === slot) return;
+    _geoInvalidateAll();
+    _ov.geoSlot = slot;
+}
+
+async function _geoFetch(item) {
+    const nodeId = item.id, lat = item.lat, lon = item.lon;
+    const key    = item.key;
+    const epoch  = _ov.geoEpoch;
+    let   ctrl   = null;
+
+    const stale = () => epoch !== _ov.geoEpoch || _geoSlotId() !== _ov.geoSlot;
+    const cleanup = () => {
+        if (_geoPendingKeys[key] === item)  delete _geoPendingKeys[key];
+        if (_geoPendingNodes[nodeId] === item) delete _geoPendingNodes[nodeId];
+        if (ctrl && _geoAbort[key] === ctrl) delete _geoAbort[key];
+    };
+
+    // Re-check the persistent cache right before burning a request.
+    const hit = _ov.latLonCache[key];
+    if (hit) {
+        _geoCache[nodeId] = { ...hit, ts: Date.now(), key };
+        _geoPaintCardsByKey(key, hit);
+        cleanup();
+        return;
     }
-    const llKeys = Object.keys(_ov.latLonCache);
-    if (llKeys.length > GEO_MAX) {
-        llKeys.slice(0, llKeys.length - GEO_MAX).forEach(k => delete _ov.latLonCache[k]);
+
+    ctrl = (typeof AbortController === 'function') ? new AbortController() : null;
+    if (ctrl) _geoAbort[key] = ctrl;
+
+    try {
+        const r = await fetch('/api/geocode?lat=' + lat + '&lon=' + lon, ctrl ? { signal: ctrl.signal } : undefined);
+        if (r && !r.ok) throw new Error('HTTP ' + r.status);
+        const d = await r.json();
+        if (stale()) return;
+
+        if (d.error === 'rate_limited') {
+            _ov.geoRateLimited = true;
+            _geoQueue.length = 0;              // stop the queue for this session
+            if (_ov.geoPumpTimer != null) { clearTimeout(_ov.geoPumpTimer); _ov.geoPumpTimer = null; }
+            _ov.geoPumpScheduled = false;
+            Object.keys(_geoPendingKeys).forEach(k => delete _geoPendingKeys[k]);
+            Object.keys(_geoPendingNodes).forEach(k => delete _geoPendingNodes[k]);
+            _geoCache[nodeId] = { short: 'Rate limited', full: '', ts: Date.now(), key };
+            _geoPaintCardsByKey(key, _geoCache[nodeId]);
+            _geoNotifyRateLimited();
+            return;
+        }
+        if (d.error) {
+            _geoCache[nodeId] = { short: 'Location unavailable', full: '', ts: Date.now(), key };
+            _geoPaintCardsByKey(key, _geoCache[nodeId]);
+            return;
+        }
+
+        const result = {
+            short: d.short || 'Unknown location',
+            full:  d.full  || '',
+            city:  d.city, county: d.county, country: d.country, postcode: d.postcode,
+        };
+        _geoCache[nodeId]   = { ...result, key, ts: Date.now() };
+        _ov.latLonCache[key] = { ...result, ts: Date.now() };  // keyed by lat,lon
+        _geoPaintCardsByKey(key, result);
+    } catch(e) {
+        if (stale() || (ctrl && ctrl.signal.aborted)) return;
+        _geoCache[nodeId] = { short: 'Unavailable', full: '', ts: Date.now(), key };
+        _geoPaintCardsByKey(key, _geoCache[nodeId]);
+    } finally {
+        cleanup();
+        _geoTrimCache();
     }
 }
 
 function _geoEnqueue(nodeId, lat, lon) {
-    // Check lat/lon disk cache first — instant, no request needed
+    _geoSyncSlot();
+    const key = _geoKey(lat, lon);
+
+    // Cached by coordinates → instant, no request. Show it immediately even
+    // if the card was rebuilt since the cache entry was created.
     const cached = _geoCacheHit(lat, lon);
     if (cached) {
-        _geoCache[nodeId] = { ...cached, ts: Date.now() };
-        _geoUpdateCard(nodeId);
+        _geoCache[nodeId] = { ...cached, ts: Date.now(), key };
+        _geoPaintCardsByKey(key, cached);
         return;
     }
-    if (_geoCache[nodeId]) { _geoUpdateCard(nodeId); return; }
-    if (_geoQueue.find(function(q){return q.id===nodeId;})) return;
-    _geoQueue.push({ id:nodeId, lat, lon });
+    // Node-level cache from this slot → repaint, don't re-request.
+    if (_geoCache[nodeId] && _geoCache[nodeId].key === key) { _geoPaintCard(nodeId, key, _geoCache[nodeId]); return; }
+
+    // Rate limited for this session → never queue, never retry.
+    if (_ov.geoRateLimited) { _geoNotifyRateLimited(); return; }
+
+    // Deduplicate: one queue entry per node and one per coordinate key.
+    // If the node already has a QUEUED (not yet dispatched) entry for a
+    // different position, that entry is now stale — drop it so this node
+    // can be re-enqueued for its new coordinate. In-flight requests are left
+    // alone: their result is key-guarded and cannot paint the moved card.
+    const prevNode = _geoPendingNodes[nodeId];
+    if (prevNode) {
+        if (prevNode.key === key) return;                  // already pending this position
+        if (prevNode.inFlight) return;                     // let it finish; next render requeues
+        const qi = _geoQueue.indexOf(prevNode);
+        if (qi >= 0) _geoQueue.splice(qi, 1);
+        delete _geoPendingNodes[nodeId];
+        if (_geoPendingKeys[prevNode.key] === prevNode) delete _geoPendingKeys[prevNode.key];
+    }
+    if (_geoPendingKeys[key]) return;                      // another node owns this coordinate
+
+    const item = { id: nodeId, lat, lon, key, inFlight: false };
+    _geoPendingNodes[nodeId] = item;
+    _geoPendingKeys[key] = item;
+    _geoQueue.push(item);
     _geoProcess();
 }
 
-async function _geoProcess() {
-    if (_ov.geoRunning || !_geoQueue.length) return;
-    _ov.geoRunning = true;
-    while (_geoQueue.length) {
-        if (!_geoQueue.length) break;
+/* Pump the queue: start at most one new request at a time, spaced by
+   GEO_STAGGER_MS. Requests may overlap — their completions are independent,
+   so a slow lookup never blocks a later fast one. */
+function _geoProcess() {
+    // Detect a slot switch even before the app re-renders the view; queued
+    // work from the old slot must never be dispatched.
+    _geoSyncSlot();
+    if (_ov.geoRateLimited) return;
+    if (_ov.geoPumpTimer != null || _ov.geoPumpScheduled) return;   // already pumping
+    if (!_geoQueue.length) return;
+    _ov.geoPumpScheduled = true;
+    _ov.geoPumpTimer = setTimeout(function () {
+        _ov.geoPumpScheduled = false;
+        _ov.geoPumpTimer = null;
+        _geoSyncSlot();
+        const epoch = _ov.geoEpoch;
+        if (epoch !== _ov.geoEpoch || _ov.geoRateLimited || !_geoQueue.length) return;
         const item = _geoQueue.shift();
-        await _geoFetch(item.id, item.lat, item.lon);
-        // Small stagger to avoid bursting; backend already rate-limits Nominatim
-        if (_geoQueue.length) await new Promise(function(res){setTimeout(res, 350);});
-    }
-    _ov.geoRunning = false;
+        if (!item) return;
+        item.inFlight = true;
+        const p = _geoFetch(item);
+        if (p && typeof p.then === 'function') {
+            _ov.geoInFlight[item.key] = p;
+            p.then(function(){ if (_ov.geoInFlight[item.key] === p) delete _ov.geoInFlight[item.key]; },
+                   function(){ if (_ov.geoInFlight[item.key] === p) delete _ov.geoInFlight[item.key]; });
+        }
+        if (_geoQueue.length && epoch === _ov.geoEpoch && !_ov.geoRateLimited) {
+            _geoProcess();              // schedule the next dispatch after the stagger
+        }
+    }, GEO_STAGGER_MS);
 }
 
 /* Load disk cache once when the module first runs */
 window._ov.latLonCache    = window._ov.latLonCache    || {};
 window._ov.diskCacheLoaded = window._ov.diskCacheLoaded || false;
 var _latLonCache = window._ov.latLonCache; // alias
+_ov.geoSlot = _geoSlotId();
 _geoLoadDiskCache();
 
 
@@ -562,6 +793,11 @@ function _ovInitMiniMap(elementId, lat, lon, hasFix, color) {
 window.c2RenderNodes = function(softUpdate = false) {
     const grid = document.getElementById('ov-node-grid');
     if (!grid) return;
+
+    // Geocode state is slot-scoped: a slot change drops node-level cache,
+    // queued work and in-flight requests before anything new is rendered.
+    _geoSyncSlot();
+
     // Clear cached DB counts if active slot changed since last render
     const _renderSlot = window._activeSlotId || 'node_0';
     if (window._ovLastRenderSlot !== _renderSlot) {
@@ -675,6 +911,47 @@ window.c2RenderNodes = function(softUpdate = false) {
             paged.forEach(n => {
                 const card = grid.querySelector(`.ov-nc[data-node-id="${CSS.escape(n.node_id)}"]`);
                 if (!card) return;
+
+                // Keep the card's geo identity in sync. If the node moved, change
+                // its key, repaint from the new coordinate's cache (or reset to
+                // Resolving) and queue a lookup for the new position.
+                const lat = window.getMeshVal(n, 'latitude');
+                const lon = window.getMeshVal(n, 'longitude');
+                const hasFix = lat != null && lat !== 0 && lon != null && lon !== 0;
+                const newKey = hasFix ? _geoKey(lat, lon) : '';
+                if ((card.dataset.geoKey || '') !== newKey) {
+                    card.dataset.geoKey = newKey;
+                    const locEl = card.querySelector('.ov-nc-loc');
+                    const txtEl = locEl && locEl.querySelector('.ov-nc-loc-txt');
+                    const tipEl = locEl && locEl.querySelector('.ov-geo-tip');
+                    if (locEl) locEl.classList.toggle('has-fix', hasFix);
+                    let geoTxt = null, geoFull = '';
+                    if (hasFix) {
+                        let geo = _geoCache[n.node_id];
+                        if (geo && geo.key && geo.key !== newKey) geo = null;   // stale for old position
+                        if (!geo && _ov.latLonCache[newKey]) {
+                            geo = _geoCache[n.node_id] = { ..._ov.latLonCache[newKey], ts: Date.now(), key: newKey };
+                        } else if (!geo) {
+                            delete _geoCache[n.node_id];
+                        }
+                        geoTxt = geo ? geo.short : 'Resolving location...';
+                        geoFull = geo ? (geo.full || '') : '';
+                    } else {
+                        geoTxt = 'No GPS fix';
+                    }
+                    if (txtEl) txtEl.textContent = geoTxt;
+                    if (tipEl) tipEl.textContent = geoFull || geoTxt;
+                    if (hasFix && !_geoCache[n.node_id]) {
+                        (function(nid, qlat, qlon, qkey, qslot) {
+                            setTimeout(function() {
+                                if (!_geoIsCurrentSlot(qslot)) return;
+                                if (!_geoLiveCard(nid, qkey)) return;
+                                _geoEnqueue(nid, qlat, qlon);
+                            }, 0);
+                        })(n.node_id, lat, lon, newKey, _geoSlotId());
+                    }
+                }
+
                 _pushSpark(n.node_id, window.getMeshVal(n,'battery_level','batteryLevel'));
                 const bat     = window.getMeshVal(n,'battery_level','batteryLevel');
                 const batPct  = bat != null ? Math.min(100, Math.max(0, bat)) : null;
@@ -777,8 +1054,17 @@ window.c2RenderNodes = function(softUpdate = false) {
             return '<div class="ov-sig-bar' + (lit?' lit':'') + '" style="height:' + (4+i*3) + 'px;' + bg + '"></div>';
         }).join('');
 
-        // Location strip
-        const geo      = _geoCache[n.node_id];
+        // Location strip — cache hit renders immediately; a miss shows the
+        // resolving placeholder and queues a single request per coordinate.
+        const geoKey   = hasFix ? _geoKey(lat, lon) : '';
+        let   geo      = _geoCache[n.node_id];
+        if (geo && (!geoKey || (geo.key && geo.key !== geoKey))) geo = null;  // node moved / lost fix
+        if (!geo && geoKey && _ov.latLonCache[geoKey]) {
+            geo = { ..._ov.latLonCache[geoKey], ts: Date.now(), key: geoKey };
+            _geoCache[n.node_id] = geo;
+        }
+        // A node that moved gets a fresh card key; results for the old key
+        // are painted only onto cards that still carry that key.
         const geoShort = geo?.short || (hasFix ? 'Resolving location...' : 'No GPS fix');
         const geoFull  = geo?.full  || '';
         const locClass = hasFix ? 'ov-nc-loc has-fix' : 'ov-nc-loc';
@@ -804,13 +1090,21 @@ window.c2RenderNodes = function(softUpdate = false) {
         const posCnt = n.historicalPositionCount ?? null;
         const tlmCnt = n.historicalTelemetryCount ?? null;
 
-        // Enqueue geo lookup after render
-        if (hasFix && !_geoCache[n.node_id]) {
-            setTimeout(() => _geoEnqueue(n.node_id, lat, lon), idx * 80);
+        // Enqueue geo lookup after render — only for cards still in this slot,
+        // and only when neither a node-level nor a coordinate cache exists.
+        if (hasFix && !geo) {
+            (function(nid, qlat, qlon, qkey, qslot){
+                setTimeout(function(){
+                    if (!_geoIsCurrentSlot(qslot)) return;
+                    if (!_geoLiveCard(nid, qkey)) return;   // card rebuilt/paged away
+                    _geoEnqueue(nid, qlat, qlon);
+                }, idx * 80);
+            })(n.node_id, lat, lon, geoKey, _geoSlotId());
         }
 
         return `<div class="ov-nc${n.isLocal||n.is_local?' nc-local':''}"
             data-node-id="${window.escapeHtml(n.node_id)}"
+            data-geo-key="${window.escapeHtml(geoKey)}"
             style="--nc-col:${color};animation-delay:${(idx%12)*0.025}s;"
             onclick="window.c2OpenNodeDetail(this.dataset.nodeId)">
 
@@ -885,6 +1179,11 @@ window.c2RenderNodes = function(softUpdate = false) {
 
         </div>`;
     }).join('');
+
+    // A full rebuild wipes every card: immediately paint anything we already
+    // know from the node-level or coordinate cache so no card shows a
+    // "Resolving location..." placeholder it doesn't have to.
+    _geoBackfillRenderedCards();
 
     // Render sparklines — bail if grid was re-rendered before RAF fires
     const _renderGen = (window._ovRenderGen = (window._ovRenderGen || 0) + 1);

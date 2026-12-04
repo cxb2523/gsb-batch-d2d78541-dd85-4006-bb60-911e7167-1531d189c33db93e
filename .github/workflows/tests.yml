@@ -29,3 +29,10 @@ jobs:
 
       - name: Tests
         run: pytest -q
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Tests del JavaScript de Consolas
+        run: node --test tests/js/*.test.mjs

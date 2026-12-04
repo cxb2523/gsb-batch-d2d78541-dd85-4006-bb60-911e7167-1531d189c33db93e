@@ -528,6 +528,16 @@ seguras, los parsers de LXC, el modo clase, las métricas y la página de
 consolas. GitHub Actions las ejecuta en cada push y pull request
 (`.github/workflows/tests.yml`).
 
+Las pestañas de Consolas llevan su propia suite en `tests/js/` (sin
+navegador: un DOM mínimo sobre `node:vm`). Comprueba la restauración desde
+`localStorage` y el `m` de la URL, el cambio y el cierre de pestañas (incluido
+cerrar la última) y que al cerrar se destruyen el xterm, el WebSocket y el DOM.
+Necesita Node 22 o posterior:
+
+```bash
+node --test tests/js/*.test.mjs
+```
+
 ## Hoja de ruta
 
 - [x] Listar y ver la ficha de KVM, LXC y Docker

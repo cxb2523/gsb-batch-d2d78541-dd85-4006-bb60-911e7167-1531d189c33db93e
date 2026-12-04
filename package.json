@@ -17,6 +17,7 @@
     "generate:types": "cross-env PAYLOAD_CONFIG_PATH=src/payload.config.ts payload generate:types",
     "lint": "eslint src",
     "lint:fix": "eslint --fix --ext .ts,.tsx src",
+    "test": "node --test tests/checkout-recalculation.test.mjs",
     "payload": "cross-env NODE_OPTIONS=--no-deprecation payload",
     "generate:sitemaps": "next-sitemap --config next-sitemap.config.cjs",
     "dev:prod": "cross-env NODE_OPTIONS=--no-deprecation rm -rf .next && pnpm build && pnpm start",

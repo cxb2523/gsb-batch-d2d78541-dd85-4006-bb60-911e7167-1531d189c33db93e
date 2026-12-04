@@ -11,7 +11,7 @@ import { useEcommerce } from "@/amerta/core/providers/EcommerceProvider";
 
 export function CustomerCheckoutForm() {
   const { form, customer, checkoutState, data, paymentMethodRef } = useContext(CheckoutContext);
-  const { handleCountryChange, total, useShippingAsBilling, setUseShippingAsBilling } = checkoutState;
+  const { total, useShippingAsBilling, setUseShippingAsBilling } = checkoutState;
   const { currency, exchangeRate, __, locale } = useEcommerce();
 
   // Auto-select default shipping on mount
@@ -20,12 +20,9 @@ export function CustomerCheckoutForm() {
       const defaultAddr = customer.address.items.find((a) => a.isDefaultShipping) || customer.address.items[0];
       if (defaultAddr) {
         form.setValue("addressId", defaultAddr.id || "");
-        if (defaultAddr.country) {
-          handleCountryChange(typeof defaultAddr.country === "string" ? defaultAddr.country : defaultAddr.country.id);
-        }
       }
     }
-  }, [customer, handleCountryChange, form]);
+  }, [customer, form]);
 
   // Clear billing address ID when "Same as shipping" is enabled
   useEffect(() => {
@@ -44,10 +41,6 @@ export function CustomerCheckoutForm() {
           selected={form.watch("addressId")}
           onSelect={(id) => {
             form.setValue("addressId", id);
-            const addr = customer?.address?.items?.find((a) => a.id === id);
-            if (addr?.country) {
-              handleCountryChange(typeof addr.country === "string" ? addr.country : addr.country.id);
-            }
           }}
         />
       </div>

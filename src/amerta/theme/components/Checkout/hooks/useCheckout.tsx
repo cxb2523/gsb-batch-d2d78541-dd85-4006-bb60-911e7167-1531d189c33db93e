@@ -13,6 +13,11 @@ import { OrderSubmissionPayload } from "@/amerta/core/types/order-submission";
 import { addressRefinement } from "@/amerta/core/utilities/address-rules";
 import { useEcommerce } from "@/amerta/core/providers/EcommerceProvider";
 import { COUNTRIES } from "@/amerta/constants";
+import { LatestRequest, runLatestRequest } from "@/amerta/theme/components/Checkout/hooks/last-request";
+import { applyDeliveryMethodsFailure, applyDeliveryMethodsSuccess, getCityOptions, parseShippingResponse } from "@/amerta/theme/components/Checkout/hooks/delivery-methods";
+import { applyTaxRatesFailure, applyTaxRatesSuccess, parseTaxResponse } from "@/amerta/theme/components/Checkout/hooks/tax-rates";
+import { calculateCheckoutTotals, DeliveryMethodPricing, TaxRatePricing } from "@/amerta/theme/components/Checkout/hooks/checkout-totals";
+import { resolveEffectiveLocation } from "@/amerta/theme/components/Checkout/hooks/effective-location";
 
 export const requiredString = (message: string) => z.string({ error: message }).min(1, message);
 
@@ -79,7 +84,6 @@ export function useCheckout({ cart: initialCart, customer, data, paymentMethodRe
   const [taxRates, setTaxRates] = useState<Array<{ id: string; name: string; rate: number; code: string }>>([]);
   const [loadingTaxes, setLoadingTaxes] = useState(false);
 
-  const [isInitialLoad, setIsInitialLoad] = useState(true);
   const { saveAddress: saveGuestAddress } = useGuestAddressStorage();
   const [showErrorDialog, setShowErrorDialog] = useState(false);
 
@@ -114,38 +118,34 @@ export function useCheckout({ cart: initialCart, customer, data, paymentMethodRe
   const watchPaymentMethodId = form.watch("paymentMethodId");
   const watchAddressId = form.watch("addressId");
 
+  // Latest accepted delivery-method selection. Kept in a ref so in-flight requests can read it
+  // without re-triggering a shipping request every time the selection changes.
   const deliveryMethodRef = useRef(watchDeliveryMethod);
 
+  // One guard per async chain: only the response of the latest selection may write state.
+  const shippingRequestRef = useRef(new LatestRequest());
+  const taxRequestRef = useRef(new LatestRequest());
+  // Country for which the currently displayed delivery methods were fetched.
+  const shippingCountryRef = useRef("");
+
+  // Logged-in customers deliver to the selected saved address; guests to the address they typed.
+  // Any change here (country, city or saved address) restarts the recalculation chain below.
+  const effectiveLocation = resolveEffectiveLocation({
+    customer,
+    addressId: watchAddressId as string | undefined,
+    country: watchCountry,
+    city: watchCity,
+  });
+  const effectiveCountryId = effectiveLocation.countryId;
+  const effectiveCity = effectiveLocation.city;
+
+  // Updates the city options for a country. The city list is derived synchronously from the country
+  // data, so the last call always wins without needing a request guard.
   const handleCountryChange = useCallback(
-    async (countryId: string) => {
-      if (!countryId) {
-        setCities([]);
-        setHasSpecificCities(false);
-        setTaxRates([]);
-        return;
-      }
-
-      const selectedCountry = data.countries.find((c) => c.id === countryId);
-      if (selectedCountry) {
-        const isSpecific = selectedCountry.citiesType === "specific";
-        setHasSpecificCities(isSpecific);
-        setCities(isSpecific && Array.isArray(selectedCountry.cities) ? selectedCountry.cities.map((city: any) => ({ id: city.code || city.city, name: city.city })) : []);
-      } else {
-        setCities([]);
-        setHasSpecificCities(false);
-      }
-
-      setLoadingTaxes(true);
-      try {
-        const response = await fetch(`/api/tax-rate/get-by-country?country=${countryId}`);
-        const resData = await response.json();
-        setTaxRates(resData.success ? resData.data : []);
-      } catch (error) {
-        console.error("Failed to fetch tax rates", error);
-        setTaxRates([]);
-      } finally {
-        setLoadingTaxes(false);
-      }
+    (countryId: string) => {
+      const options = getCityOptions(countryId ? data.countries.find((c) => c.id === countryId) : undefined);
+      setHasSpecificCities(options.hasSpecificCities);
+      setCities(options.cities);
     },
     [data.countries],
   );
@@ -154,72 +154,111 @@ export function useCheckout({ cart: initialCart, customer, data, paymentMethodRe
     deliveryMethodRef.current = watchDeliveryMethod;
   }, [watchDeliveryMethod]);
 
+  // Tax rates + city options follow the effective country (address-aware).
   useEffect(() => {
-    const loadShippingMethods = async () => {
-      let countryId = watchCountry;
-      let cityValue = watchCity;
+    // Ignore the outstanding request when this effect is cleaned up (new selection or unmount).
+    const guard = taxRequestRef.current;
+    handleCountryChange(effectiveCountryId);
 
-      if (customer && watchAddressId) {
-        const addr = customer.address?.items?.find((a) => a.id === watchAddressId);
-        if (addr) {
-          countryId = typeof addr.country === "string" ? addr.country : addr.country?.id || "";
-          cityValue = addr.city || "";
-        }
+    if (!effectiveCountryId) {
+      guard.invalidate();
+      setTaxRates([]);
+      setLoadingTaxes(false);
+      return () => guard.invalidate();
+    }
+
+    setLoadingTaxes(true);
+    void runLatestRequest(
+      guard,
+      async () => {
+        const response = await fetch(`/api/tax-rate/get-by-country?country=${effectiveCountryId}`);
+        return parseTaxResponse(await response.json());
+      },
+      {
+        onSuccess: (rates) => setTaxRates(applyTaxRatesSuccess(rates)),
+        onFailure: (error) => {
+          console.error("Failed to fetch tax rates", error);
+          // A failure means "no tax known for this country", never the previous country's rates.
+          setTaxRates(applyTaxRatesFailure());
+        },
+        onSettled: () => setLoadingTaxes(false),
+      },
+    );
+
+    return () => guard.invalidate();
+  }, [effectiveCountryId, handleCountryChange]);
+
+  // Delivery methods follow the effective country + city.
+  useEffect(() => {
+    const guard = shippingRequestRef.current;
+
+    if (!effectiveCountryId) {
+      shippingCountryRef.current = "";
+      guard.invalidate();
+      setDeliveryMethods([]);
+      setLoadingDeliveryMethods(false);
+      if (deliveryMethodRef.current) {
+        deliveryMethodRef.current = "";
+        form.setValue("deliveryMethodId", "");
       }
+      return () => guard.invalidate();
+    }
 
-      if (!countryId) return;
+    // Moving to another country: drop the previous country's prices right away so the summary never
+    // pairs the new country with the old shipping cost while the request is in flight. The user's
+    // selection is kept in the form and re-validated against the fresh list below.
+    if (shippingCountryRef.current !== effectiveCountryId) {
+      shippingCountryRef.current = effectiveCountryId;
+      setDeliveryMethods([]);
+    }
 
-      setLoadingDeliveryMethods(true);
-      try {
-        const params = new URLSearchParams({ country: countryId, locale: locale });
-        if (cityValue) params.append("city", cityValue);
+    const params = new URLSearchParams({ country: effectiveCountryId, locale: locale });
+    if (effectiveCity) params.append("city", effectiveCity);
 
+    setLoadingDeliveryMethods(true);
+    void runLatestRequest(
+      guard,
+      async () => {
         const response = await fetch(`/api/shipping/get?${params.toString()}`);
-        const resData = await response.json();
-
-        const currentMethod = deliveryMethodRef.current;
-        if (resData.success && Array.isArray(resData.data)) {
-          setDeliveryMethods(resData.data);
-          if (resData.data.length > 0 && (!currentMethod || !isInitialLoad)) {
-            const currentExists = resData.data.find((m: any) => m.id === currentMethod);
-            if (!currentExists) {
-              form.setValue("deliveryMethodId", resData.data[0].id);
-            }
+        return parseShippingResponse(await response.json());
+      },
+      {
+        onSuccess: (methods) => {
+          // Keep the user's choice when it is still offered, otherwise fall back to the first method.
+          const state = applyDeliveryMethodsSuccess(deliveryMethodRef.current, methods);
+          setDeliveryMethods(state.deliveryMethods);
+          if (state.deliveryMethodId !== deliveryMethodRef.current) {
+            deliveryMethodRef.current = state.deliveryMethodId;
+            form.setValue("deliveryMethodId", state.deliveryMethodId);
           }
-          if (isInitialLoad) setIsInitialLoad(false);
-        } else {
-          setDeliveryMethods([]);
-        }
-      } catch (err) {
-        console.error("Error loading shipping methods:", err);
-        setDeliveryMethods([]);
-      } finally {
-        setLoadingDeliveryMethods(false);
-      }
-    };
+        },
+        onFailure: (error) => {
+          console.error("Error loading shipping methods:", error);
+          // Failure clears the methods and the selection, so the summary shows no shipping cost.
+          const state = applyDeliveryMethodsFailure();
+          setDeliveryMethods(state.deliveryMethods);
+          deliveryMethodRef.current = state.deliveryMethodId;
+          form.setValue("deliveryMethodId", state.deliveryMethodId);
+        },
+        onSettled: () => setLoadingDeliveryMethods(false),
+      },
+    );
 
-    loadShippingMethods();
-  }, [watchCountry, watchCity, watchAddressId, customer, isInitialLoad, form]);
-
-  useEffect(() => {
-    if (watchCountry) handleCountryChange(watchCountry);
-  }, [watchCountry, handleCountryChange]);
+    return () => guard.invalidate();
+  }, [effectiveCountryId, effectiveCity, locale, form]);
 
   const selectedShippingMethod = deliveryMethods.find((m) => m.id === watchDeliveryMethod);
   const subtotal = cart?.subtotal || 0;
   const discount = cart?.discount || 0;
-  // Free when an offer (cart rule) gives free delivery, or the order reaches the method's free threshold
-  const qualifiesForFree = !!cart?.freeDelivery || (selectedShippingMethod?.freeThreshold && subtotal >= selectedShippingMethod.freeThreshold);
-  const shippingCost = qualifiesForFree ? 0 : selectedShippingMethod?.cost || 0;
-
-  const shippingTax = selectedShippingMethod?.taxable ? shippingCost * ((selectedShippingMethod.taxRate || 0) / 100) : 0;
-
-  const orderTaxRate = taxRates.length > 0 ? taxRates.reduce((sum, r) => sum + (r.rate || 0), 0) / 100 : 0;
-  const orderTaxPercentage = orderTaxRate * 100;
-
-  const tax = (subtotal - discount) * orderTaxRate;
-  const totalTax = tax + shippingTax;
-  const safeTotal = subtotal - discount + shippingCost + totalTax;
+  const totals = calculateCheckoutTotals({
+    subtotal,
+    discount,
+    cartFreeDelivery: cart?.freeDelivery,
+    selectedDeliveryMethod: selectedShippingMethod as DeliveryMethodPricing | undefined,
+    taxRates: taxRates as TaxRatePricing[],
+  });
+  const { qualifiesForFree, shippingCost, orderTaxPercentage, tax } = totals;
+  const safeTotal = totals.total;
   const [, setInvalidSubmissionCount] = useState(0);
   const [useShippingAsBilling, setUseShippingAsBilling] = useState(true);
 

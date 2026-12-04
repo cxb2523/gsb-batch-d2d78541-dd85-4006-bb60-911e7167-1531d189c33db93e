@@ -1,0 +1,58 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+
+# Runtime data
+data/
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+
+# Config (contains secrets)
+.mesh-dash_config
+
+# Virtual environments
+venv/
+mesh-dash_venv/
+mesh-dash_venv_new/
+mesh-dash_venv_old_*/
+
+# Backups
+backup/
+mesh-dash_backup_*/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment
+.env
+
+# Maintainer-only release settings (server paths, credential locations)
+.env.release
+.env.*
+!.env.example
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Update/runtime leftovers
+*.part
+*.mdtmp
+*.tmp[0-9]*
+version.tag
+
+# R3.2 plugins: per-install state (secrets, history) never belongs in git or a release
+plugins/mqtt_hub/config.json
+plugins/automations/config.json
+plugins/solar_health/config.json
+plugins/coverage/config.json

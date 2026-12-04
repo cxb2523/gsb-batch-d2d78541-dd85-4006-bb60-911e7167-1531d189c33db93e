@@ -132,6 +132,8 @@
     "showingProducts": "Mostrando {shown} de {total} productos",
     "loadingMore": "Cargando mas…",
     "noMoreProducts": "No hay mas productos para cargar",
+    "loadMoreFailed": "No se pudieron cargar mas productos",
+    "retry": "Reintentar",
     "filters": "Filtros",
     "sortBy": "Ordenar por",
     "resetFilters": "Restablecer filtros",

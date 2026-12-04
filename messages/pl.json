@@ -132,6 +132,8 @@
     "showingProducts": "Wyświetlanie {shown} z {total} produktów",
     "loadingMore": "Ładowanie kolejnych…",
     "noMoreProducts": "Brak kolejnych produktów",
+    "loadMoreFailed": "Nie udało się załadować kolejnych produktów",
+    "retry": "Ponów próbę",
     "filters": "Filtry",
     "sortBy": "Sortuj wg",
     "resetFilters": "Resetuj filtry",

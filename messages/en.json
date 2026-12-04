@@ -132,6 +132,8 @@
     "showingProducts": "Showing {shown} of {total} products",
     "loadingMore": "Loading more…",
     "noMoreProducts": "No more products to load",
+    "loadMoreFailed": "Couldn't load more products",
+    "retry": "Retry",
     "filters": "Filters",
     "sortBy": "Sort by",
     "resetFilters": "Reset filters",

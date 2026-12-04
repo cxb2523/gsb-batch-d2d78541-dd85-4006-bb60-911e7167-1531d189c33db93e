@@ -1,0 +1,40 @@
+{
+  "name": "campussphere",
+  "private": true,
+  "version": "0.1.0",
+  "description": "CampusSphere — a free, open-source university community platform",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*",
+    "apps/web",
+    "apps/next-fallback"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "npm run dev --workspace @campussphere/web",
+    "dev:api": "npm run dev --workspace @campussphere/api",
+    "build": "npm run build --workspace @campussphere/api && npm run build --workspace @campussphere/web",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "db:migrate": "node scripts/db.mjs migrate",
+    "db:status": "node scripts/db.mjs status",
+    "db:seed": "tsx --env-file-if-exists=.env scripts/seed.mjs",
+    "db:seed:demo": "node scripts/seed-demo.mjs",
+    "db:reset": "node scripts/db.mjs reset",
+    "db:verify": "node scripts/db.mjs verify",
+    "db:embed-migrations": "node scripts/embed-migrations.mjs",
+    "db:embed-demo": "node scripts/embed-demo.mjs",
+    "storage:cors": "tsx --env-file-if-exists=.env scripts/storage-cors.ts",
+    "admin:bootstrap": "tsx --env-file-if-exists=.env scripts/bootstrap-superadmin.mjs",
+    "worker": "tsx --env-file-if-exists=.env scripts/worker.ts",
+    "smoke": "node scripts/smoke.mjs",
+    "load": "node scripts/load.mjs",
+    "start:web": "npm run start --workspace @campussphere/web",
+    "start:api": "npm run start --workspace @campussphere/api"
+  },
+  "dependencies": {
+    "tsx": "^4.23.15"
+  }
+}

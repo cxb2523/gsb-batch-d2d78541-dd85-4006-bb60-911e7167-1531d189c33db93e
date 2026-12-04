@@ -65,7 +65,11 @@ export function ProfileForm({ profile, hostOs, viewerMode, onSave, onDelete, onR
   });
 
   const [previewError, setPreviewError] = useState(false);
+  // Bumped on every profile switch so a stale <img> load/error can never write
+  // into the preview of the profile now selected.
+  const [previewToken, setPreviewToken] = useState(0);
   const [previewBuster, setPreviewBuster] = useState(0);
+  const activePreviewToken = useRef(0);
 
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -119,9 +123,22 @@ export function ProfileForm({ profile, hostOs, viewerMode, onSave, onDelete, onR
       });
     }
     // Re-fetch the preview for the newly selected profile (bust the cache).
+    // A fresh token invalidates any screenshot request still in flight from the
+    // previous profile, and clearing the error lets the load be attempted again.
+    activePreviewToken.current += 1;
+    setPreviewToken(activePreviewToken.current);
     setPreviewError(false);
     setPreviewBuster(Date.now());
   }, [profile?.id]);
+
+  // A token is retired on unmount as well: a load settling afterwards must not
+  // touch state that no longer exists.
+  useEffect(() => {
+    const token = activePreviewToken.current;
+    return () => {
+      if (activePreviewToken.current === token) activePreviewToken.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     if (hostOs === "macos") {
@@ -376,8 +393,17 @@ export function ProfileForm({ profile, hostOs, viewerMode, onSave, onDelete, onR
           <section>
             <h3 className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-3">Last preview</h3>
             <img
+              // Remount per selection so an earlier profile's request can never
+              // resolve into this element; the token check below is the second
+              // line of defense for events that fire after the switch.
+              key={`${profile!.id}-${previewToken}`}
               src={`/api/profiles/${profile!.id}/screenshot?t=${previewBuster}`}
-              onError={() => setPreviewError(true)}
+              onLoad={() => {
+                if (activePreviewToken.current === previewToken) setPreviewError(false);
+              }}
+              onError={() => {
+                if (activePreviewToken.current === previewToken) setPreviewError(true);
+              }}
               alt="Last browser preview"
               className="w-full rounded-md border border-border bg-surface-1 object-contain max-h-72"
             />

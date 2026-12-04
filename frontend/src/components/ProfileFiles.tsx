@@ -48,19 +48,48 @@ export function useProfileFiles(profileId: string) {
   // A list response that started before a mutation describes a world that no longer exists.
   const mutations = useRef(0);
   const listing = useRef(false);
+  // Identifies the profile "generation" the hook is currently serving. Bumped
+  // on every profileId change and on unmount; an async call resolving after a
+  // switch/unmount sees a different value and refuses to touch the state.
+  const profileGeneration = useRef(0);
+
+  // Every profile gets a clean slate: the previous profile's list, transfer
+  // toasts and error must never appear under the newly selected one.
+  useEffect(() => {
+    profileGeneration.current += 1;
+    mutations.current = 0;
+    // A listing from the previous profile may still hold the single-flight
+    // lock; release it so the new profile can fetch its own files.
+    listing.current = false;
+    setFiles([]);
+    setTransfers([]);
+    setError(null);
+    const generation = profileGeneration.current;
+    return () => {
+      // Retire on switch AND unmount, so anything still in flight can never
+      // write into a successor profile's state or a dead component.
+      if (profileGeneration.current === generation) {
+        profileGeneration.current += 1;
+      }
+    };
+  }, [profileId]);
 
   const refresh = useCallback(async () => {
     if (listing.current) return; // single-flight: a slow poll must not stack up
     listing.current = true;
-    const generation = mutations.current;
+    const generation = profileGeneration.current;
+    const mutationGeneration = mutations.current;
     try {
       const next = await api.listProfileFiles(profileId);
-      if (generation !== mutations.current) return;
+      // Stale if the profile switched/unmounted, or a mutation landed meanwhile.
+      if (profileGeneration.current !== generation || mutations.current !== mutationGeneration) return;
       // Replacing the array on every poll re-renders rows the user is aiming at. Only
       // publish a genuinely different list.
       setFiles((prev) => (sameFiles(prev, next) ? prev : next));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to list files");
+      if (profileGeneration.current === generation && mutations.current === mutationGeneration) {
+        setError(err instanceof Error ? err.message : "Failed to list files");
+      }
     } finally {
       listing.current = false;
     }
@@ -75,11 +104,16 @@ export function useProfileFiles(profileId: string) {
         const id = `${Date.now()}-${file.name}-${Math.random().toString(36).slice(2, 8)}`;
         setTransfers((prev) => [...prev, { id, name: file.name, state: "uploading", file }]);
         mutations.current += 1;
+        const generation = profileGeneration.current;
         try {
           const added = await api.uploadProfileFile(profileId, file);
+          // A profile switch or unmount while this was uploading retires the
+          // result: it belongs to the old profile, never the one now shown.
+          if (profileGeneration.current !== generation) continue;
           setFiles((prev) => [added, ...prev.filter((f) => f.id !== added.id)]);
           setTransfers((prev) => prev.map((t) => (t.id === id ? { ...t, state: "done" } : t)));
         } catch (err) {
+          if (profileGeneration.current !== generation) continue;
           const message = err instanceof Error ? err.message : "Upload failed";
           setTransfers((prev) =>
             prev.map((t) => (t.id === id ? { ...t, state: "failed", error: message } : t)),
@@ -87,7 +121,9 @@ export function useProfileFiles(profileId: string) {
         } finally {
           // Bump on settle as well as on start: a poll issued while this upload was in
           // flight would otherwise land afterwards and erase the row it just added.
-          mutations.current += 1;
+          if (profileGeneration.current === generation) {
+            mutations.current += 1;
+          }
         }
       }
     },
@@ -113,8 +149,13 @@ export function useProfileFiles(profileId: string) {
   useEffect(() => {
     const done = transfers.filter((t) => t.state === "done");
     if (done.length === 0) return;
+    const generation = profileGeneration.current;
     const timer = setTimeout(
-      () => setTransfers((prev) => prev.filter((t) => t.state !== "done")),
+      () => {
+        if (profileGeneration.current === generation) {
+          setTransfers((prev) => prev.filter((t) => t.state !== "done"));
+        }
+      },
       6000,
     );
     return () => clearTimeout(timer);
@@ -124,14 +165,21 @@ export function useProfileFiles(profileId: string) {
 
   const remove = useCallback(
     async (fileId: string) => {
+      mutations.current += 1;
+      const generation = profileGeneration.current;
+      const mutationGeneration = mutations.current;
       try {
-        mutations.current += 1;
         await api.deleteProfileFile(profileId, fileId);
+        if (profileGeneration.current !== generation) return;
         setFiles((prev) => prev.filter((f) => f.id !== fileId));
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Delete failed");
+        if (profileGeneration.current === generation) {
+          setError(err instanceof Error ? err.message : "Delete failed");
+        }
       } finally {
-        mutations.current += 1;
+        if (profileGeneration.current === generation && mutations.current === mutationGeneration) {
+          mutations.current += 1;
+        }
       }
     },
     [profileId],

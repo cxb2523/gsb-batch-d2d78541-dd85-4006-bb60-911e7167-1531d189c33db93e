@@ -1,5 +1,6 @@
 import type { IslandEnvelope, IslandHandle } from '@next-federation/protocol'
 import { logger } from '@next-federation/sdk'
+import { releaseStylesheets, retainStylesheets } from './stylesheet-registry.ts'
 
 /** One island root, keyed to its container node. */
 export type IslandEntry = {
@@ -14,6 +15,11 @@ export type IslandEntry = {
   latest: IslandEnvelope
   buildId: string
   bootstrap: string
+  /**
+   * Stylesheet hrefs this entry currently retains in the head. A new build
+   * swaps the set atomically; the entry holds exactly one reference each.
+   */
+  css: readonly string[]
 }
 
 // Keyed to the node, never to an effect: StrictMode and hidden <Activity>
@@ -43,11 +49,16 @@ export function getEntry(el: HTMLElement): IslandEntry | undefined {
   return entries.get(el)
 }
 
-/** Registers a fresh entry for `el`, replacing any previous one. */
+/**
+ * Registers a fresh entry for `el`, replacing any previous one. The caller
+ * destroys the previous entry first (see `rebootstrap`); the stylesheet
+ * references the entry takes are released again in `destroyEntry`.
+ */
 export function registerEntry(
   el: HTMLElement,
   envelope: IslandEnvelope
 ): IslandEntry {
+  const css = [...new Set(envelope.css)]
   const entry: IslandEntry = {
     el,
     handle: null,
@@ -56,10 +67,61 @@ export function registerEntry(
     latest: envelope,
     buildId: envelope.buildId,
     bootstrap: envelope.bootstrap,
+    css,
   }
   entries.set(el, entry)
   live.add(entry)
+  retainStylesheets(css)
   syncSweepTimer()
+  return entry
+}
+
+/**
+ * Replaces a live entry on its node with a fresh one for a new build
+ * (re-bootstrap), transferring the stylesheet references instead of
+ * dropping them: an href both envelopes reference keeps its single count
+ * and its head link, an href the new build no longer references loses one
+ * count, and a new href gains one. The old entry's handle is destroyed once,
+ * exactly as `destroyEntry` would.
+ */
+export function replaceEntry(
+  stale: IslandEntry,
+  envelope: IslandEnvelope
+): IslandEntry {
+  const css = [...new Set(envelope.css)]
+  const kept = new Set(css)
+  releaseStylesheets(stale.css.filter((href) => !kept.has(href)))
+  retainStylesheets(css.filter((href) => !stale.css.includes(href)))
+
+  const { handle } = stale
+  stale.handle = null
+  stale.hydrated = false
+  live.delete(stale)
+  if (entries.get(stale.el) === stale) entries.delete(stale.el)
+
+  const entry: IslandEntry = {
+    el: stale.el,
+    handle: null,
+    hydrated: false,
+    original: envelope,
+    latest: envelope,
+    buildId: envelope.buildId,
+    bootstrap: envelope.bootstrap,
+    css,
+  }
+  entries.set(entry.el, entry)
+  live.add(entry)
+  syncSweepTimer()
+  if (!handle) return entry
+  try {
+    handle.destroy()
+  } catch (error) {
+    logger.error(
+      'NF-012',
+      `Island "${entry.original.remote}" (build ${entry.buildId}) failed to unmount.`,
+      error
+    )
+  }
   return entry
 }
 
@@ -68,8 +130,11 @@ export function destroyEntry(entry: IslandEntry): void {
   const { handle } = entry
   entry.handle = null
   entry.hydrated = false
-  live.delete(entry)
+  const wasLive = live.delete(entry)
   if (entries.get(entry.el) === entry) entries.delete(entry.el)
+  // Release once per entry: a second destroy call finds the entry already
+  // gone from `live`, so the counts cannot drift below zero.
+  if (wasLive) releaseStylesheets(entry.css)
   syncSweepTimer()
   if (!handle) return
   try {

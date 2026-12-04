@@ -20,14 +20,11 @@ import {
   destroyEntry,
   getEntry,
   registerEntry,
+  replaceEntry,
   sweep,
 } from './island-registry.ts'
 import type { IslandEntry } from './island-registry.ts'
-import {
-  ensureStylesheet,
-  supportsResources,
-  useIsomorphicLayoutEffect,
-} from './react-compat.ts'
+import { supportsResources, useIsomorphicLayoutEffect } from './react-compat.ts'
 
 export type IslandMountProps = {
   /** From `fetchIsland` (or the Next helpers built on it); its HTML is rendered as-is. */
@@ -63,22 +60,23 @@ const defaultLoadBootstrap = (url: string): Promise<IslandBootstrapModule> =>
   )
 
 /**
- * The island's stylesheets are React 19 stylesheet resources. React loads each
- * href once across all islands, never removes one, and inserts it in
- * `<head>` in its own precedence group, after Next's CSS. In server HTML it is
- * emitted ahead of the island markup: in `<head>` when React renders the
- * document (App Router), at the start of the app's HTML otherwise (Pages
- * Router), so a server-rendered island never paints unstyled. A mount on the
- * client (SPA, client navigation) inserts the stylesheets with `preinit`
- * instead of rendering `<link precedence>`: a rendered one would hold the
- * whole commit (the host's navigation) until it loads, up to 60 s for a
- * stalled stylesheet.
- *
- * React 18 has no stylesheet resources. There a client mount appends a
- * `<link data-precedence>` to the end of `<head>` (once per href, never
- * removed); server HTML carries an inline `<link data-precedence>` ahead of
- * the island markup, and hydration adds the same head copy, so the styles
- * stay when the inline link leaves with its island.
+ * The island's stylesheets follow the island registry's entry lifecycle:
+ * registering an entry retains every href of its envelope in `<head>` and
+ * destroying it releases them, so a shared href keeps one link while any
+ * island uses it and the last user's teardown (a normal unmount or the
+ * background sweep once its node leaves the document) removes it. A
+ * redeploy swaps the entry, which drops the hrefs the new build no longer
+ * references and keeps the ones it still uses. The links are plain head
+ * links managed by `stylesheet-registry` on React 18 and 19 alike: React
+ * 19's own resource cache has no release API, so it cannot express the
+ * teardown. In server HTML each stylesheet is still emitted ahead of the
+ * island markup: in `<head>` when React renders the document (App Router),
+ * at the start of the app's HTML otherwise (Pages Router), so a
+ * server-rendered island never paints unstyled; hydration adopts those
+ * links instead of duplicating them. A client mount (SPA, client
+ * navigation) inserts the head links from the mount effect, so a stalled
+ * stylesheet never holds the host's commit: unlike a rendered
+ * `<link precedence>`, a plain link does not suspend the commit.
  */
 const ISLAND_CSS_PRECEDENCE = 'next-federation'
 
@@ -136,15 +134,6 @@ export function IslandMount(props: IslandMountProps): ReactElement {
   )
   const [clientMount] = useState(clientNow)
   const css = [...new Set(envelope.css)]
-  if (clientMount) {
-    for (const href of css) ensureStylesheet(href)
-  }
-  const cssKey = css.join('\n')
-  // React 18, server-rendered or hydrated node: the head copy of its inline links.
-  useIsomorphicLayoutEffect(() => {
-    if (clientMount || supportsResources()) return
-    for (const href of css) ensureStylesheet(href)
-  }, [clientMount, cssKey])
 
   useEffect(() => {
     const el = ref.current
@@ -330,12 +319,15 @@ export function IslandMount(props: IslandMountProps): ReactElement {
       a.buildId === b.buildId && a.bootstrap === b.bootstrap
     // Rule 5: the remote redeployed; the only case where the HTML is replaced.
     const rebootstrap = (stale: IslandEntry, next: IslandEnvelope) => {
-      destroyEntry(stale)
+      // The registry swaps the entry and transfers its stylesheet
+      // references in one step: hrefs the new build keeps never drop to
+      // zero, hrefs it retires lose their last count here.
+      const entry = replaceEntry(stale, next)
       // Trust boundary: see the note on `dangerouslySetInnerHTML` below.
       el.innerHTML = applyIdPrefix(next, mountId).html
       rewritten.current = { el, envelope: next }
       el.dataset.nfState = 'booting'
-      boot(registerEntry(el, next))
+      boot(entry)
     }
     if (!sameBuild(entry, envelope)) {
       needsBoot = false

@@ -1,14 +1,19 @@
 import { createServer } from 'node:http'
 import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { act, startTransition } from 'react'
+import { act, StrictMode, startTransition } from 'react'
 import { createRoot, hydrateRoot, type Root } from 'react-dom/client'
 import { renderToString } from 'react-dom/server'
 import type {
   IslandBootstrapModule,
   IslandEnvelope,
 } from '@next-federation/protocol'
-import { IslandMount } from '../src/index.ts'
+import { IslandMount } from '../src/island-mount.tsx'
+import { getLiveIslandCount } from '../src/island-registry.ts'
+import {
+  getStylesheetRefCount,
+  resetStylesheetRefs,
+} from '../src/stylesheet-registry.ts'
 ;(
   globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true
@@ -80,6 +85,7 @@ beforeEach(() => {
   run++
   SHOP_CSS = sheet('shop')
   ADS_CSS = sheet('ads')
+  resetStylesheetRefs()
   document.head.innerHTML = ''
   document.body.innerHTML = ''
   container = document.createElement('div')
@@ -133,11 +139,30 @@ test('hydration (Pages Router): server links are adopted, no recoverable error',
     })
   })
   expect(errors).toEqual([])
-  expect(sheets(document).map((s) => s.href)).toEqual([SHOP_CSS, ADS_CSS])
+  // React 19 moves each server link into <head>: exactly one managed link
+  // per unique href document-wide, carrying the reference counts.
+  expect(
+    sheets(document)
+      .map((s) => s.href)
+      .sort()
+  ).toEqual([SHOP_CSS, ADS_CSS].sort())
+  expect(
+    sheets(document.head)
+      .map((s) => s.href)
+      .sort()
+  ).toEqual([SHOP_CSS, ADS_CSS].sort())
+  for (const href of [SHOP_CSS, ADS_CSS]) {
+    const head = document.head.querySelector<HTMLLinkElement>(
+      `link[rel="stylesheet"][href="${href}"]`
+    )
+    expect(head?.getAttribute('data-nf-css')).toBe('')
+  }
+  expect(getStylesheetRefCount(SHOP_CSS)).toBe(2)
+  expect(getStylesheetRefCount(ADS_CSS)).toBe(1)
   expect(container.querySelectorAll('[data-nf-root]')).toHaveLength(3)
 })
 
-test('a new build adds its stylesheet next to the old one', async () => {
+test('a redeploy swaps the head link: the old build-only href leaves, the new one arrives', async () => {
   const B2_CSS = sheet('shop-b2')
   root = createRoot(container)
   await act(async () =>
@@ -145,6 +170,7 @@ test('a new build adds its stylesheet next to the old one', async () => {
       <IslandMount envelope={envelope()} loadBootstrap={loadBootstrap} />
     )
   )
+  expect(sheets(document.head).map((s) => s.href)).toEqual([SHOP_CSS])
   await act(async () =>
     root!.render(
       <IslandMount
@@ -157,7 +183,114 @@ test('a new build adds its stylesheet next to the old one', async () => {
       />
     )
   )
+  // The old build no longer references SHOP_CSS: its link is removed instead
+  // of lingering for the page's lifetime.
+  expect(sheets(document.head).map((s) => s.href)).toEqual([B2_CSS])
+})
+
+test('a redeploy keeps an href the new build still references (no refetch churn)', async () => {
+  const B2_CSS = sheet('shop-b2')
+  root = createRoot(container)
+  await act(async () =>
+    root!.render(
+      <IslandMount envelope={envelope()} loadBootstrap={loadBootstrap} />
+    )
+  )
+  const [shared] = document.head.querySelectorAll<HTMLLinkElement>(
+    `link[href="${SHOP_CSS}"]`
+  )
+  await act(async () =>
+    root!.render(
+      <IslandMount
+        envelope={envelope({
+          buildId: 'b2',
+          css: [SHOP_CSS, B2_CSS],
+          bootstrap: 'https://shop.example.com/_nf/b2/bootstrap.js',
+        })}
+        loadBootstrap={loadBootstrap}
+      />
+    )
+  )
   expect(sheets(document.head).map((s) => s.href)).toEqual([SHOP_CSS, B2_CSS])
+  // The same element stayed in place: React did not remove/re-insert it.
+  expect(
+    document.head.querySelector<HTMLLinkElement>(`link[href="${SHOP_CSS}"]`)
+  ).toBe(shared)
+})
+
+test('unmounting the last user removes the head link; a shared href survives', async () => {
+  function Page({ showFirst }: { showFirst: boolean }) {
+    return (
+      <main>
+        {showFirst ? (
+          <IslandMount envelope={envelope()} loadBootstrap={loadBootstrap} />
+        ) : null}
+        <IslandMount
+          envelope={envelope({ remote: 'cart' })}
+          loadBootstrap={loadBootstrap}
+        />
+        <IslandMount
+          envelope={envelope({
+            remote: 'ads',
+            buildId: 'b7',
+            css: [ADS_CSS],
+            bootstrap: 'https://ads.example.com/_nf/b7/bootstrap.js',
+          })}
+          loadBootstrap={loadBootstrap}
+        />
+      </main>
+    )
+  }
+  root = createRoot(container)
+  await act(async () => root!.render(<Page showFirst />))
+  expect(
+    sheets(document.head)
+      .map((s) => s.href)
+      .sort()
+  ).toEqual([ADS_CSS, SHOP_CSS].sort())
+  // One of the two SHOP_CSS users unmounts: the shared href stays.
+  await act(async () => root!.render(<Page showFirst={false} />))
+  expect(sheets(document.head).map((s) => s.href)).toEqual([SHOP_CSS, ADS_CSS])
+  // The last SHOP_CSS user unmounts: nothing remains once the deferred
+  // registry teardown (a one-task delay, by design) runs.
+  await act(async () => root!.render(null))
+  await act(async () => new Promise((r) => setTimeout(r, 5)))
+  expect(sheets(document.head).map((s) => s.href)).toEqual([])
+})
+
+test('StrictMode mount/unmount keeps one link per href and removes it on teardown', async () => {
+  root = createRoot(container)
+  await act(async () =>
+    root!.render(
+      <StrictMode>
+        <IslandMount envelope={envelope()} loadBootstrap={loadBootstrap} />
+      </StrictMode>
+    )
+  )
+  const hrefs = sheets(document.head).map((s) => s.href)
+  expect(hrefs).toEqual([SHOP_CSS])
+  await act(async () => root!.unmount())
+  root = null
+  await act(async () => new Promise((r) => setTimeout(r, 5)))
+  expect(sheets(document.head)).toEqual([])
+})
+
+test('a node detached without an effect cleanup is reclaimed by the sweep with its stylesheets', async () => {
+  root = createRoot(container)
+  await act(async () =>
+    root!.render(
+      <IslandMount envelope={envelope()} loadBootstrap={loadBootstrap} />
+    )
+  )
+  expect(getStylesheetRefCount(SHOP_CSS)).toBe(1)
+  // Remove the container behind React's back, as a hidden <Activity> teardown
+  // can: no effect cleanup runs, only the registry sweep notices it.
+  container.remove()
+  await act(async () => {
+    getLiveIslandCount()
+  })
+  expect(getStylesheetRefCount(SHOP_CSS)).toBe(0)
+  expect(sheets(document.head)).toEqual([])
 })
 
 test('duplicate hrefs in one envelope render one link, without a duplicate-key warning', async () => {

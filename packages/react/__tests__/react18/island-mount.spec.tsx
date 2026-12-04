@@ -7,6 +7,13 @@ import type {
   IslandEnvelope,
 } from '@next-federation/protocol'
 import { IslandMount } from '../../src/island-mount.tsx'
+import { getLiveIslandCount } from '../../src/island-registry.ts'
+import {
+  getStylesheetRefCount,
+  resetStylesheetRefs,
+} from '../../src/stylesheet-registry.ts'
+
+const BOOT_2 = 'https://shop.example.com/_nf/b2/bootstrap.js'
 ;(
   globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true
@@ -56,6 +63,7 @@ let container: HTMLElement
 let root: Root | null
 
 beforeEach(() => {
+  resetStylesheetRefs()
   document.head.innerHTML = ''
   document.body.innerHTML = ''
   container = document.createElement('div')
@@ -65,6 +73,7 @@ beforeEach(() => {
 
 afterEach(() => {
   if (root) act(() => root!.unmount())
+  resetStylesheetRefs()
 })
 
 it('runs on React 18', () => {
@@ -176,4 +185,66 @@ it('one of two islands with the same css unmounts: the head link stays', () => {
   expect(container.querySelectorAll('[data-nf-root]')).toHaveLength(1)
   expect(headLinks()).toHaveLength(1)
   expect(headLinks()[0]!.isConnected).toBe(true)
+})
+
+it('the last user unmounting removes the head link, including after a redeploy', async () => {
+  const CSS_B = '/b.css'
+  act(() => {
+    root = createRoot(container)
+    root.render(
+      <IslandMount envelope={envelope()} loadBootstrap={loadBootstrap} />
+    )
+  })
+  expect(headLinks()).toHaveLength(1)
+  act(() =>
+    root!.render(
+      <IslandMount
+        envelope={envelope({ buildId: 'b2', bootstrap: BOOT_2, css: [CSS_B] })}
+        loadBootstrap={loadBootstrap}
+      />
+    )
+  )
+  expect(headLinks(CSS_B)).toHaveLength(1)
+  expect(headLinks(CSS)).toHaveLength(0)
+  act(() => root!.unmount())
+  root = null
+  // The registry teardown is deferred by one task, like the root's.
+  await act(async () => new Promise((r) => setTimeout(r, 5)))
+  expect(headLinks(CSS_B)).toHaveLength(0)
+  expect(document.head.querySelectorAll('link[data-nf-css]')).toHaveLength(0)
+})
+
+it('StrictMode repeated effects keep one count and release it once on teardown', async () => {
+  act(() => {
+    root = createRoot(container)
+    root.render(
+      <StrictMode>
+        <IslandMount envelope={envelope()} loadBootstrap={loadBootstrap} />
+      </StrictMode>
+    )
+  })
+  const links = headLinks()
+  expect(links).toHaveLength(1)
+  expect(links[0]!.getAttribute('data-nf-css')).toBe('')
+  act(() => root!.unmount())
+  root = null
+  await act(async () => new Promise((r) => setTimeout(r, 5)))
+  expect(headLinks()).toHaveLength(0)
+  expect(getStylesheetRefCount(CSS)).toBe(0)
+})
+
+it('a detached node is reclaimed by the sweep, which releases its stylesheet', () => {
+  act(() => {
+    root = createRoot(container)
+    root.render(
+      <IslandMount envelope={envelope()} loadBootstrap={loadBootstrap} />
+    )
+  })
+  expect(headLinks()).toHaveLength(1)
+  container.remove()
+  act(() => {
+    getLiveIslandCount()
+  })
+  expect(headLinks()).toHaveLength(0)
+  expect(getStylesheetRefCount(CSS)).toBe(0)
 })

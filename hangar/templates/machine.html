@@ -1,0 +1,666 @@
+{% extends "base.html" %}
+{% from "_fields.html" import render_fields %}
+{% block title %}{{ m.name }} · Hangar{% endblock %}
+{% block head %}
+{% if m.state == "running" %}<link rel="stylesheet" href="{{ static('vendor/xterm/xterm.css') }}">{% endif %}
+{% endblock %}
+{# Mensaje de la última acción. En Ajustes sale dentro de la sección afectada. #}
+{% macro flash() %}
+{% if msg %}<div class="alert ok" data-toast>{{ icon("check") }}<span>{{ msg }}</span></div>{% endif %}
+{% if error %}<div class="alert error">{{ icon("alert") }}<span>{{ error }}</span></div>{% endif %}
+{% endmacro %}
+{% block content %}
+{% set base_url = "/m/" ~ m.kind ~ "/" ~ (m.id | urlencode) %}
+{% set state_es = {"running": "Encendida", "stopped": "Apagada", "paused": "Pausada"} %}
+{% set section_icons = {"General": "list", "Recursos": "cpu", "Discos": "disk", "Almacenamiento": "disk",
+                        "Red": "network", "Pantalla": "monitor", "Variables de entorno": "settings"} %}
+{% set flash_in_section = tab == "settings" and sec in ("config", "delete") %}
+
+<nav class="crumbs" aria-label="Estás en">
+  <a href="/">Máquinas</a>{{ icon("chevron-right") }}
+  {% if meta.module in modules %}<a href="/?module={{ meta.module | urlencode }}">{{ meta.module }}</a>{{ icon("chevron-right") }}{% endif %}
+  <span>{{ m.name }}</span>
+</nav>
+
+<section class="machine-head" id="machine-head" data-state="{{ m.state }}"
+         data-state-url="/api/state/{{ m.kind }}/{{ m.id | urlencode }}">
+  <div>
+    <h1>{{ m.name }}</h1>
+    <div class="head-meta">
+      <span class="state {{ m.state }}"><span class="dot {{ m.state }}"></span>{{ state_es.get(m.state, "Estado desconocido") }}</span>
+      <span class="badge {{ m.kind }}">{{ driver.label }}</span>
+      <form method="post" action="{{ base_url }}/module" class="module-inline">
+        <input type="hidden" name="next" value="{{ request.url.path }}{{ ('?' ~ request.url.query) if request.url.query }}">
+        <select name="module" data-autosubmit aria-label="Módulo" title="Módulo al que pertenece">
+          <option value="">Sin módulo</option>
+          {% for k in modules %}<option value="{{ k }}" {{ "selected" if meta.module == k }}>{{ k }}</option>{% endfor %}
+        </select>
+      </form>
+      {% for t in meta.tag_list %}<span class="tag">{{ t }}</span>{% endfor %}
+    </div>
+    <div class="head-facts">
+      <span class="fact">{{ icon("cpu") }}{% if m.vcpus %}<strong>{{ "%g" | format(m.vcpus) }}</strong> vCPU{% else %}CPU sin límite{% endif %}</span>
+      <span class="fact">{{ icon("memory") }}{% if m.memory_mib %}<strong>{{ m.memory }}</strong>{% else %}RAM sin límite{% endif %}</span>
+      {% for ip in m.ips %}
+      {% if m.state == "running" %}
+      <button class="copy" type="button" data-copy="{{ ip.split('/')[0] }}" title="Copiar la IP">{{ ip }}{{ icon("copy") }}</button>
+      {% else %}
+      <button class="copy stale" type="button" data-copy="{{ ip.split('/')[0] }}"
+              title="Última IP conocida: ahora no está encendida. Pulsa para copiarla."><span class="stale-label">última</span>{{ ip }}{{ icon("copy") }}</button>
+      {% endif %}
+      {% endfor %}
+    </div>
+    {% if meta.description %}<p class="lead">{{ meta.description }}</p>{% endif %}
+  </div>
+  <div class="actions">
+    {% if m.state == "running" and driver.console_url is defined %}
+    <a class="btn" href="{{ base_url }}/webconsole" target="_blank" rel="noopener"
+       title="Abre la consola web (noVNC) de OpenStack en otra pestaña">{{ icon("terminal") }}<span>Consola web</span>{{ icon("external") }}</a>
+    {% endif %}
+    {% if m.state == "running" and driver.has_terminal %}
+    <button class="btn" type="button" id="console-toggle" aria-expanded="false"
+            data-console-url="{{ base_url }}/console/ws"
+            title="Abrir u ocultar la consola sin salir de la ficha">{{ icon("terminal") }}<span>Consola</span></button>
+    {% endif %}
+    {% if m.display %}
+    <form method="post" action="{{ base_url }}/display">
+      <button class="btn" title="Abre la pantalla ({{ m.display | upper }}) con virt-viewer en tu escritorio">{{ icon("monitor") }} Pantalla</button>
+    </form>
+    {% endif %}
+    {% if m.state == "running" %}
+    <span class="sep"></span>
+    <form method="post" action="{{ base_url }}/restart" data-confirm-title="Reiniciar {{ m.name }}"
+          data-confirm="La máquina se reinicia ahora." data-confirm-label="Reiniciar">
+      <button class="btn">{{ icon("restart") }} Reiniciar</button>
+    </form>
+    <form method="post" action="{{ base_url }}/stop" data-confirm-title="Apagar {{ m.name }}"
+          data-confirm="Se le pide al sistema que se apague de forma ordenada." data-confirm-label="Apagar" data-confirm-danger>
+      <button class="btn danger">{{ icon("power") }} Apagar</button>
+    </form>
+    <form method="post" action="{{ base_url }}/kill" data-confirm-title="Forzar el apagado de {{ m.name }}"
+          data-confirm="Corta la máquina en seco, como quitar el cable: puede perderse lo que no esté guardado. Úsalo solo si no responde a «Apagar»."
+          data-confirm-label="Forzar apagado" data-confirm-danger>
+      <button class="btn danger subtle" title="Corta la máquina en seco. Úsalo si no responde a Apagar.">{{ icon("bolt") }} Forzar</button>
+    </form>
+    {% elif m.state == "paused" %}
+    <form method="post" action="{{ base_url }}/start">
+      <button class="btn primary">{{ icon("play") }} Reanudar</button>
+    </form>
+    <form method="post" action="{{ base_url }}/kill" data-confirm-title="Forzar el apagado de {{ m.name }}"
+          data-confirm="Corta la máquina en seco: puede perderse lo que no esté guardado."
+          data-confirm-label="Forzar apagado" data-confirm-danger>
+      <button class="btn danger subtle">{{ icon("bolt") }} Forzar apagado</button>
+    </form>
+    {% else %}
+    <form method="post" action="{{ base_url }}/start">
+      <button class="btn primary">{{ icon("play") }} Arrancar</button>
+    </form>
+    {% endif %}
+  </div>
+</section>
+
+<div class="alert info" id="state-changed" hidden>
+  {{ icon("info") }}<span>El estado de la máquina ha cambiado. Recarga cuando termines lo que estás escribiendo.</span>
+  <a class="btn small" href="">Recargar</a>
+</div>
+{% if not flash_in_section %}{{ flash() }}{% endif %}
+
+<nav class="tabs" aria-label="Secciones de la máquina">
+  {% for key, (label, tab_icon) in tabs.items() %}
+  <a href="{{ base_url }}?tab={{ key }}" class="{{ 'active' if tab == key }}" {{ 'aria-current="page"' | safe if tab == key }}>{{ icon(tab_icon) }}{{ label }}</a>
+  {% endfor %}
+</nav>
+
+{% if tab == "info" %}
+{% set ov = overview %}
+<div class="overview">
+  <section class="card ov-card">
+    <h2>{{ icon("network") }}Red <a class="card-link" href="{{ base_url }}?tab=network">Gestionar</a></h2>
+    {% if ov.ifaces %}
+    <ul class="ov-list">
+      {% for i in ov.ifaces %}
+      <li>
+        <div class="ov-main">
+          <a class="ov-name" href="/networks" title="Ver las redes">{{ i.network or "sin red" }}</a>
+          {% if i.mac %}<span class="muted small mono">{{ i.mac }}</span>{% endif %}
+        </div>
+        <div class="ov-side">
+          {% for ip in i.ips %}
+          <button class="copy" type="button" data-copy="{{ ip.split('/')[0] }}" title="Copiar la IP">{{ ip }}{{ icon("copy") }}</button>
+          {% else %}
+          {% if i.defined_ip %}<span class="mono small" title="IP configurada; la máquina no la tiene ahora mismo">{{ i.defined_ip }}</span>
+          {% else %}<span class="muted small">{{ "sin IP todavía" if m.state == "running" else "sin IP (apagada)" }}</span>{% endif %}
+          {% endfor %}
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+    {% if ov.ssh %}
+    <div class="ov-ssh"><span class="muted small">Entrar por SSH</span>
+      <button class="copy" type="button" data-copy="{{ ov.ssh }}" title="Copiar el comando">{{ ov.ssh }}{{ icon("copy") }}</button></div>
+    {% if ov.ssh_user %}
+    <details class="fold">
+      <summary>Usuario SSH: {{ ov.ssh_user }}</summary>
+      <form method="post" action="{{ base_url }}/ssh-user" class="inline-form">
+        <label>Usuario <input name="user" value="{{ ov.ssh_user }}" autocomplete="off" pattern="[a-z_][a-z0-9_.\-]{0,31}" required></label>
+        <button class="btn small">Guardar</button>
+      </form>
+      <p class="muted small">El de la consola de Hangar y el del comando de arriba. Pon el que crea tu cloud-init (p. ej. el tuyo) si no es el de la imagen.</p>
+    </details>
+    {% endif %}
+    {% endif %}
+    {% else %}
+    <div class="empty-state compact">
+      {{ icon("network") }}<p>No está conectada a ninguna red.</p>
+      <a class="btn small" href="{{ base_url }}?tab=network">{{ icon("plus") }} Conectar a una red</a>
+    </div>
+    {% endif %}
+  </section>
+
+  {% if driver.live_usage %}
+  <section class="card ov-card">
+    <h2>{{ icon("activity") }}Consumo {% if m.state == "running" %}<a class="card-link" href="{{ base_url }}?tab=metrics">Ver gráficas</a>{% endif %}</h2>
+    {% if m.state == "running" %}
+    <div class="ov-usage" data-overview-usage="/api/metrics/{{ m.kind }}/{{ m.id | urlencode }}">
+      {% set u = ov.usage %}
+      <div class="ov-meter">
+        <div class="ov-meter-head"><span>CPU</span>
+          <strong data-use="cpu">{% if u and u.cpu_pct is not none %}{{ "%.1f" | format(u.cpu_pct) }} %{% else %}Midiendo…{% endif %}</strong></div>
+        <div class="meter"><span data-bar="cpu" style="width: {{ (u.cpu_pct or 0) if u else 0 }}%"></span></div>
+        <span class="muted small">de toda la CPU del equipo</span>
+      </div>
+      <div class="ov-meter">
+        <div class="ov-meter-head"><span>RAM</span>
+          <strong data-use="mem">{% if u %}{{ u.mem_used | human }}{% else %}…{% endif %}</strong></div>
+        <div class="meter"><span data-bar="mem" style="width: {{ (u.mem_pct or 0) if u else 0 }}%"></span></div>
+        <span class="muted small" data-use="mem-note">{% if u and u.mem_limit %}de {{ u.mem_limit | human }}{% else %}sin límite de memoria{% endif %}</span>
+      </div>
+    </div>
+    {% else %}
+    <div class="empty-state compact">
+      {{ icon("power") }}<p>{{ "Está pausada" if m.state == "paused" else "Está apagada" }}: no consume nada.</p>
+      <form method="post" action="{{ base_url }}/start">
+        <button class="btn small">{{ icon("play") }} {{ "Reanudar" if m.state == "paused" else "Arrancar" }}</button>
+      </form>
+    </div>
+    {% endif %}
+  </section>
+  {% endif %}
+
+  {% if m.kind == "kvm" %}
+  <section class="card ov-card">
+    <h2>{{ icon("disk") }}Discos <a class="card-link" href="{{ base_url }}?tab=disks">Gestionar</a></h2>
+    {% if ov.disks %}
+    <ul class="ov-list">
+      {% for d in ov.disks %}
+      <li>
+        <div class="ov-main">
+          <span class="ov-name">{{ d.target }}</span>
+          <span class="muted small mono" title="{{ d.path }}">{{ d.path.rsplit("/", 1)[-1] }}</span>
+        </div>
+        <div class="ov-side"><strong>{{ (d.size | human) if d.size else "—" }}</strong>
+          {% if d.format %}<span class="muted small">{{ d.format }}</span>{% endif %}</div>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <div class="empty-state compact">{{ icon("disk") }}<p>No tiene discos.</p></div>
+    {% endif %}
+  </section>
+  {% endif %}
+
+  {% if ov.snap_count is not none %}
+  <section class="card ov-card">
+    <h2>{{ icon("camera") }}Snapshots <span class="n">{{ ov.snap_count }}</span>
+      <a class="card-link" href="{{ base_url }}?tab=snapshots">{{ "Ver todos" if ov.snap_count else "Crear" }}</a></h2>
+    {% if ov.last_snap %}
+    <ul class="ov-list">
+      <li>
+        <div class="ov-main">
+          <span class="ov-name">{{ ov.last_snap.name }}</span>
+          <span class="muted small">{{ ov.last_snap.description or "el más reciente" }}</span>
+        </div>
+        <div class="ov-side"><span class="small nowrap">{{ ov.last_snap.created }}</span></div>
+      </li>
+    </ul>
+    {% else %}
+    <div class="empty-state compact">
+      {{ icon("camera") }}<p>Sin snapshots: no hay punto al que volver si algo sale mal.</p>
+      <a class="btn small" href="{{ base_url }}?tab=snapshots">{{ icon("plus") }} Hacer el primero</a>
+    </div>
+    {% endif %}
+  </section>
+  {% endif %}
+
+  <section class="card ov-card ov-notes">
+    <h2>{{ icon("note") }}Notas <a class="card-link" href="{{ base_url }}?tab=notes">{{ "Editar" if meta.notes else "Escribir" }}</a></h2>
+    {% if meta.notes %}
+    <div class="prose ov-notes-body">{{ meta.notes | markdown }}</div>
+    {% else %}
+    <div class="empty-state compact">
+      {{ icon("note") }}<p>Apunta aquí cómo está montada, usuarios de prueba o lo que te pidan en clase.</p>
+      <a class="btn small" href="{{ base_url }}?tab=notes">{{ icon("plus") }} Añadir notas</a>
+    </div>
+    {% endif %}
+  </section>
+</div>
+
+<details class="card tech">
+  <summary>{{ icon("list") }}Detalles técnicos
+    <span class="muted small">UUID, arquitectura, configuración completa…</span>{{ icon("chevron-down", "chev") }}</summary>
+  <div class="grid tech-grid">
+    {% for title, rows in m.sections.items() if rows %}
+    <section>
+      <h3>{{ icon(section_icons.get(title, "list")) }}{{ title }}</h3>
+      <dl>
+        {% for label, value in rows %}
+        <dt>{{ label }}</dt><dd class="{{ 'mono' if '/' in value or ':' in value }}">{{ value }}</dd>
+        {% endfor %}
+      </dl>
+    </section>
+    {% endfor %}
+  </div>
+</details>
+
+{% elif tab == "metrics" %}
+{% if tab_error %}
+<div class="alert error">{{ icon("alert") }}<span>{{ tab_error }}</span></div>
+{% elif m.state == "running" and usage %}
+<section class="card metrics-card" data-metrics-url="/api/metrics/{{ m.kind }}/{{ m.id | urlencode }}"
+         data-mem-limit="{{ 1 if usage.mem_limit else 0 }}">
+  <div class="metrics-head">
+    <h2>{{ icon("activity") }}Consumo en vivo</h2>
+    <span class="muted small" id="metrics-updated">Ahora</span>
+  </div>
+  <div class="metrics-grid">
+    <div class="metric">
+      <div class="metric-title"><span>CPU</span>
+        <strong id="metric-cpu">{% if usage.cpu_pct is none %}Midiendo…{% else %}{{ "%.1f" | format(usage.cpu_pct) }} %{% endif %}</strong></div>
+      <canvas class="spark" id="metric-cpu-chart" height="96"></canvas>
+      <span class="muted small" id="metric-cpu-note">% de toda la CPU del host</span>
+    </div>
+    <div class="metric">
+      <div class="metric-title"><span title="Memoria que ocupa la máquina en el host">RAM</span>
+        <strong id="metric-mem">{% if usage.mem_limit %}{{ usage.mem_used | human }} / {{ usage.mem_limit | human }}{% else %}{{ usage.mem_used | human }}{% endif %}</strong></div>
+      <canvas class="spark" id="metric-mem-chart" height="96"></canvas>
+      <span class="muted small" id="metric-mem-note">{% if usage.mem_limit %}{{ "%.1f" | format(usage.mem_pct) }} % del límite{% else %}sin límite configurado{% endif %}</span>
+    </div>
+  </div>
+  <p class="muted small">Se actualiza cada 3 s mientras esta pestaña está abierta. La gráfica guarda los últimos minutos.</p>
+  <script type="application/json" id="metric-history">{{ usage.history | tojson }}</script>
+</section>
+{% else %}
+<div class="card"><div class="empty-state">
+  {{ icon("activity") }}
+  <p><strong>La máquina está {{ "pausada" if m.state == "paused" else "apagada" }}</strong>Arráncala para ver su consumo en vivo.</p>
+  <form method="post" action="{{ base_url }}/start">
+    <button class="btn small primary">{{ icon("play") }} {{ "Reanudar" if m.state == "paused" else "Arrancar" }}</button>
+  </form>
+</div></div>
+{% endif %}
+
+{% elif tab == "network" %}
+{% if tab_error %}
+<div class="alert error">{{ icon("alert") }}<span>{{ tab_error }}</span></div>
+{% else %}
+<div class="stack narrow">
+<section class="card">
+  <h2>{{ icon("network") }}Interfaces <span class="n">{{ ifaces | length }}</span></h2>
+  {% for i in ifaces %}
+  <div class="iface">
+    <div class="iface-head">
+      <div>
+        <strong>{{ i.network }}</strong>
+        <span class="muted small mono">{{ i.mac }}{% if i.model %} · {{ i.model }}{% endif %}</span>
+        <div class="small">
+          {% set shown = i.ips or ([i.defined_ip] if i.defined_ip else []) %}
+          {% for ip in shown %}
+          <button class="copy" type="button" data-copy="{{ ip.split('/')[0] }}" title="Copiar la IP">{{ ip }}{{ icon("copy") }}</button>
+          {% else %}
+          <span class="muted">{{ "Sin IP" if m.state == "running" else "Apagada, sin IP anotada" }}</span>
+          {% endfor %}
+          {% if i.defined_ip %}<span class="tag current" title="IP anotada en Hangar o reserva de la red">configurada</span>{% endif %}
+          <span class="muted">· {{ i.ip_config }}</span>
+        </div>
+        {% if not i.ips and not i.defined_ip and not i.dhcp %}
+        <p class="muted small">Hangar no puede ver una IP estática puesta dentro de la máquina (no hay agente, DHCP ni ARP).
+          Anótala abajo para que aparezca siempre.</p>
+        {% endif %}
+      </div>
+      {% if iface_fields %}
+      <form method="post" action="{{ base_url }}/network/{{ i.key | urlencode }}/remove"
+            data-confirm-title="Quitar la interfaz" data-confirm="Se desconecta de «{{ i.network }}» y se quita de la máquina."
+            data-confirm-label="Quitar" data-confirm-danger>
+        <button class="btn small danger subtle">{{ icon("trash") }} Quitar</button>
+      </form>
+      {% endif %}
+    </div>
+    <details class="fold">
+      <summary>{{ ("IP anotada: " ~ i.defined_ip) if i.defined_ip else "Anotar la IP" }}</summary>
+      <form method="post" action="{{ base_url }}/network/{{ i.key | urlencode }}/defined-ip" class="inline-form">
+        <label>IP / máscara <input name="ip" value="{{ i.defined_ip }}" placeholder="10.0.0.5/24"></label>
+        <button class="btn small">Guardar</button>
+      </form>
+      <p class="muted small">Solo es una nota de Hangar: se muestra aunque la máquina esté apagada. Déjalo vacío para borrarla.</p>
+    </details>
+    {% if i.can_set_ip %}
+    <details class="fold">
+      <summary>Cambiar la IP de la máquina</summary>
+      <form method="post" action="{{ base_url }}/network/{{ i.key | urlencode }}/ip" class="inline-form"
+            data-confirm-title="Cambiar la IP" data-confirm="{{ i.set_ip_hint }}" data-confirm-label="Cambiar">
+        <label>Modo
+          <select name="mode" data-ip-mode>
+            <option value="static">Estática</option>
+            <option value="dhcp">{{ "Quitar reserva (IP libre del rango)" if i.dhcp else "DHCP" }}</option>
+          </select>
+        </label>
+        <label data-static>IP / máscara <input name="address" placeholder="192.168.10.20/24" value="{{ (i.ips | first) if i.ips else '' }}"></label>
+        {% if not i.dhcp %}
+        <label data-static>Puerta de enlace <input name="gateway" placeholder="opcional"></label>
+        <label data-static>DNS <input name="dns" placeholder="opcional, p. ej. 1.1.1.1 8.8.8.8"></label>
+        {% endif %}
+        <button class="btn primary small">Aplicar</button>
+      </form>
+      <p class="muted small">{{ i.set_ip_hint }}</p>
+    </details>
+    {% else %}
+    <p class="muted small">{{ i.set_ip_hint }}</p>
+    {% endif %}
+  </div>
+  {% else %}
+  <div class="empty-state">{{ icon("network") }}<p><strong>Sin interfaces de red</strong>Conéctala a una red con el formulario de abajo.</p></div>
+  {% endfor %}
+</section>
+
+{% if iface_fields %}
+<form class="card edit-form" method="post" action="{{ base_url }}/network/add">
+  <h2>{{ icon("plus") }}Añadir interfaz</h2>
+  {{ render_fields(iface_fields) }}
+  <div class="form-foot">
+    <button class="btn primary">Añadir</button>
+    <a class="muted small" href="/networks">Ver todas las redes →</a>
+  </div>
+</form>
+{% endif %}
+</div>
+{% endif %}
+
+{% elif tab == "disks" %}
+{% if tab_error %}
+<div class="alert error">{{ icon("alert") }}<span>{{ tab_error }}</span></div>
+{% else %}
+<div class="stack narrow">
+<section class="card">
+  <h2>{{ icon("disk") }}Discos <span class="n">{{ disks | length }}</span></h2>
+  {% if disks %}
+  <div class="table-wrap flat">
+  <table>
+    <thead><tr><th>Dispositivo</th><th>Tamaño</th><th>Formato</th><th>Ruta</th></tr></thead>
+    <tbody>
+    {% for d in disks %}
+      <tr>
+        <td class="nowrap"><strong>{{ d.target }}</strong>{% if d.bus %} <span class="tag">{{ d.bus }}</span>{% endif %}</td>
+        <td class="nowrap">{{ d.size | human if d.size else "—" }}</td>
+        <td class="muted">{{ d.format or "—" }}</td>
+        <td class="mono small">{{ d.path }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% else %}
+  <div class="empty-state">{{ icon("disk") }}<p><strong>No hay discos</strong>Añade uno con el formulario de abajo.</p></div>
+  {% endif %}
+  <p class="muted small">Para ampliar un disco que ya existe, ve a <a href="{{ base_url }}?tab=settings">Ajustes</a>.</p>
+</section>
+
+<form class="card edit-form" method="post" action="{{ base_url }}/disks/add"
+      data-confirm-title="Añadir un disco" data-confirm="Se crea un disco vacío y se conecta a {{ m.name }}." data-confirm-label="Crear y conectar">
+  <h2>{{ icon("plus") }}Añadir disco</h2>
+  {{ render_fields(disk_fields) }}
+  <div class="form-foot">
+    <button class="btn primary">Crear y conectar</button>
+    <span class="muted small">Se crea vacío: luego hay que formatearlo y montarlo dentro de la VM.</span>
+  </div>
+</form>
+</div>
+{% endif %}
+
+{% elif tab == "snapshots" %}
+{% if driver.no_snapshots_reason %}
+<div class="alert info">{{ icon("info") }}<span>{{ driver.no_snapshots_reason }}</span></div>
+{% elif tab_error %}
+<div class="alert error">{{ icon("alert") }}<span>{{ tab_error }}</span></div>
+{% else %}
+<div class="stack">
+<section class="card">
+  <h2>{{ icon("camera") }}Snapshots <span class="n">{{ snaps | length }}</span></h2>
+  {% if snaps %}
+  <div class="table-wrap flat">
+  <table class="snapshots">
+    <thead><tr><th>Nombre</th><th>Fecha</th><th>Estado</th><th>Descripción</th><th></th></tr></thead>
+    <tbody>
+    {% for s in snaps | reverse %}
+      <tr>
+        <td><strong>{{ s.name }}</strong>
+          {% if s.current %}<span class="tag current" title="La máquina parte de este snapshot">actual</span>{% endif %}
+          {% if s.parent %}<div class="muted small">desde {{ s.parent }}</div>{% endif %}
+        </td>
+        <td class="nowrap">{{ s.created }}</td>
+        <td class="muted">{{ s.state }}</td>
+        <td>{{ s.description }}</td>
+        <td><div class="row-actions">
+          <form method="post" action="{{ base_url }}/snapshots/{{ s.name | urlencode }}/revert"
+                data-confirm-title="Volver a «{{ s.name }}»" data-confirm-label="Volver a este snapshot"
+                data-confirm="La máquina vuelve a como estaba el {{ s.created }}. Se pierde todo lo que haya cambiado después.{% if m.kind == 'openstack' %} En OpenStack se reconstruye desde la imagen: conserva nombre, IPs y volúmenes conectados.{% endif %}">
+            <button class="btn small">{{ icon("restart") }} Volver a este</button>
+          </form>
+          <form method="post" action="{{ base_url }}/snapshots/{{ s.name | urlencode }}/delete"
+                data-confirm-title="Borrar el snapshot «{{ s.name }}»" data-confirm-label="Borrar" data-confirm-danger
+                data-confirm="No se podrá volver a este punto. La máquina no cambia.">
+            <button class="btn small danger subtle" title="Borrar el snapshot" aria-label="Borrar el snapshot {{ s.name }}">{{ icon("trash") }}</button>
+          </form>
+        </div></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% else %}
+  <div class="empty-state">{{ icon("camera") }}<p><strong>Todavía no hay snapshots</strong>Haz uno antes de un cambio arriesgado para poder volver atrás.</p>
+    <a class="btn small" href="#f-snap-desc">{{ icon("plus") }} Hacer el primero</a></div>
+  {% endif %}
+</section>
+
+<form class="card edit-form" method="post" action="{{ base_url }}/snapshots/create">
+  <h2>{{ icon("plus") }}Nuevo snapshot</h2>
+  {% if not driver.snapshot_name_auto %}
+  <div class="field">
+    <label for="f-snap-name">Nombre</label>
+    <input id="f-snap-name" name="name" value="{{ default_snapshot_name }}" required>
+  </div>
+  {% endif %}
+  <div class="field">
+    <label for="f-snap-desc">Descripción <span class="muted">(opcional)</span></label>
+    <input id="f-snap-desc" name="description" placeholder="Antes de instalar Apache…">
+  </div>
+  <div class="form-foot">
+    <button class="btn primary" {{ "disabled" if m.kind == "lxc" and m.state != "stopped" }}>{{ icon("camera") }} Crear snapshot</button>
+    {% if m.kind == "lxc" %}
+    <span class="muted small">En LXC el contenedor debe estar apagado para crear o volver a un snapshot (se copia el rootfs entero).</span>
+    {% elif m.kind == "openstack" %}
+    <span class="muted small">Se guarda como una imagen del proyecto (tarda unos minutos). Mejor con la instancia apagada, para que el disco quede consistente.</span>
+    {% elif m.state == "running" %}
+    <span class="muted small">Está encendida: se guarda también la memoria, y la VM se pausa unos segundos.</span>
+    {% endif %}
+  </div>
+</form>
+</div>
+{% endif %}
+
+{% elif tab == "users" %}
+{% if tab_error %}
+<div class="alert error">{{ icon("alert") }}<span>{{ tab_error }}</span></div>
+{% else %}
+<section class="card">
+  <h2>{{ icon("users") }}Usuarios <span class="n">{{ users | length }}</span></h2>
+  {% if not users %}
+  <div class="empty-state">{{ icon("users") }}<p><strong>No se han encontrado usuarios</strong>No se pudo leer /etc/passwd de esta máquina.</p></div>
+  {% else %}
+  <div class="table-wrap flat">
+  <table class="users">
+    <thead><tr><th>Usuario</th><th>UID</th><th>Home</th><th>Shell</th></tr></thead>
+    <tbody>
+    {% for u in users %}
+      <tr class="{{ 'system' if not u.can_login }}">
+        <td><strong>{{ u.name }}</strong>{% if u.can_login %} <span class="tag current">login</span>{% endif %}</td>
+        <td>{{ u.uid }}</td><td class="mono">{{ u.home }}</td><td class="mono">{{ u.shell }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% endif %}
+</section>
+{% endif %}
+
+{% elif tab == "notes" %}
+<div class="grid notes">
+  <form class="card notes-form" method="post" action="{{ base_url }}/meta">
+    <h2>{{ icon("note") }}Editar</h2>
+    <label>Módulo
+      <select name="module">
+        <option value="">— Sin módulo —</option>
+        {% for k, label in modules.items() %}<option value="{{ k }}" {{ "selected" if meta.module == k }}>{{ k }} · {{ label }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Descripción corta
+      <input name="description" value="{{ meta.description }}" placeholder="Para qué sirve esta máquina">
+    </label>
+    <label>Etiquetas <span class="muted">(separadas por comas)</span>
+      <input name="tags" value="{{ meta.tags }}" placeholder="lab, log4j, asir">
+    </label>
+    <label>Notas · cómo está montada <span class="muted">(Markdown)</span>
+      <textarea name="notes" rows="16" placeholder="## Servicios&#10;- Apache en :80&#10;&#10;## Credenciales de laboratorio&#10;...">{{ meta.notes }}</textarea>
+    </label>
+    <div class="form-foot">
+      <button class="btn primary">Guardar</button>
+      {% if meta.updated_at %}<span class="muted small">Última edición: {{ meta.updated_at.replace("T", " ") }}</span>{% endif %}
+    </div>
+  </form>
+  <section class="card">
+    <h2>Vista previa</h2>
+    <div class="prose">
+      {% if meta.notes %}{{ meta.notes | markdown }}{% else %}<div class="empty-state">{{ icon("note") }}<p><strong>Aún no hay notas</strong>Apunta aquí cómo está montada la máquina: servicios, puertos, usuarios del laboratorio…</p></div>{% endif %}
+    </div>
+  </section>
+</div>
+
+{% elif tab == "settings" %}
+<div class="stack narrow">
+  <section id="edit">
+    {% if edit_error %}
+    <div class="alert error">{{ icon("alert") }}<span>{{ edit_error }}</span></div>
+    {% else %}
+    <form class="card edit-form" method="post" action="{{ base_url }}/edit"
+          data-confirm-title="Aplicar los cambios" data-confirm="Se cambia la configuración de {{ m.name }}." data-confirm-label="Aplicar">
+      <h2>{{ icon("cpu") }}Recursos</h2>
+      {{ render_fields(fields) }}
+      <div class="form-foot">
+        <button class="btn primary">Aplicar cambios</button>
+        {% if m.kind == "kvm" and m.state == "running" %}
+        <span class="muted small">Está encendida: CPU y memoria se aplican en el próximo arranque.</span>
+        {% endif %}
+      </div>
+    </form>
+    {% endif %}
+  </section>
+
+  <div id="config">
+    {% if flash_in_section and sec == "config" %}{{ flash() }}{% endif %}
+    {% if m.kind == "kvm" %}
+    <section class="card">
+      <h2>{{ icon("activity") }}Agente QEMU</h2>
+      {% if has_agent %}
+      <p class="muted">El canal <code>org.qemu.guest_agent.0</code> ya está configurado.</p>
+      {% else %}
+      <p class="muted">La VM no tiene el canal del agente. Sin él, Hangar no puede leer las IPs estáticas,
+        los usuarios ni cambiar la IP desde fuera.</p>
+      <form method="post" action="{{ base_url }}/agent"
+            data-confirm-title="Añadir el canal del agente" data-confirm="Se añade a la configuración de {{ m.name }}." data-confirm-label="Añadir">
+        <button class="btn primary small">{{ icon("plus") }} Añadir canal del agente</button>
+      </form>
+      {% endif %}
+      <p class="small muted">Dentro de la VM, instala y arranca el agente:</p>
+      <pre class="raw small">sudo apt install qemu-guest-agent
+sudo systemctl enable --now qemu-guest-agent</pre>
+    </section>
+    {% endif %}
+    <details class="card">
+      <summary>{{ icon("note") }}{{ m.raw_label }} <span class="muted small">(solo lectura)</span>{{ icon("chevron-down", "chev") }}</summary>
+      <pre class="raw">{{ m.raw_config }}</pre>
+    </details>
+  </div>
+
+  <section id="delete">
+    {% if flash_in_section and sec == "delete" %}{{ flash() }}{% endif %}
+    {% if plan_error %}
+    <div class="alert error">{{ icon("alert") }}<span>{{ plan_error }}</span></div>
+    {% else %}
+    <form class="card edit-form danger-zone" method="post" action="{{ base_url }}/delete">
+      <h2>{{ icon("trash") }}Borrar {{ m.name }}</h2>
+      {% if m.state != "stopped" and driver.delete_needs_stop %}
+      <div class="alert warn">{{ icon("alert") }}<span>Está {{ "encendida" if m.state == "running" else "pausada" }}: apágala antes de borrarla.</span></div>
+      {% endif %}
+      <div class="plan">
+        <div>
+          <strong>Se borrará</strong>
+          <ul>{% for item in plan.delete %}<li>{{ item }}</li>{% endfor %}</ul>
+        </div>
+        {% if plan.keep %}
+        <div>
+          <strong>Se conserva</strong>
+          <ul>{% for item in plan.keep %}<li>{{ item }}</li>{% endfor %}</ul>
+        </div>
+        {% endif %}
+      </div>
+      {{ render_fields(plan.options) }}
+      <div class="field">
+        <label for="f-confirm">Escribe <code>{{ m.name }}</code> para confirmar</label>
+        <input id="f-confirm" name="confirm_name" autocomplete="off" required>
+      </div>
+      <div class="form-foot">
+        <button class="btn danger-solid" {{ "disabled" if m.state != "stopped" and driver.delete_needs_stop }}>{{ icon("trash") }} Borrar para siempre</button>
+        <span class="muted small">No se puede deshacer.</span>
+      </div>
+    </form>
+    {% endif %}
+  </section>
+</div>
+{% endif %}
+
+{% if m.state == "running" and driver.has_terminal %}
+<section class="console-drawer" id="console-drawer" hidden aria-label="Consola de {{ m.name }}">
+  <div class="console-drawer-resize" id="console-drawer-resize" role="separator"
+       aria-orientation="horizontal" aria-label="Redimensionar la consola"
+       aria-valuemin="180" tabindex="0" title="Arrastra para cambiar el alto"></div>
+  <div class="console-drawer-bar">
+    <span class="dot running"></span>
+    <strong>{{ m.name }}</strong>
+    <span class="muted small" id="console-drawer-status">Conectando…</span>
+    <a class="muted small" href="/consoles?m={{ (m.kind ~ '/' ~ m.id) | urlencode }}">Abrir en pestañas</a>
+    <button class="btn small" type="button" id="console-drawer-close">Cerrar</button>
+  </div>
+  <div class="console-drawer-term" id="console-drawer-term"></div>
+</section>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+{% if m.state == "running" %}
+<script src="{{ static('vendor/xterm/xterm.js') }}"></script>
+<script src="{{ static('vendor/xterm/addon-fit.js') }}"></script>
+<script src="{{ static('xterm-keys.js') }}"></script>
+<script>initConsoleDrawer();</script>
+{% endif %}
+{% endblock %}

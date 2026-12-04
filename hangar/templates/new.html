@@ -1,0 +1,157 @@
+{% extends "base.html" %}
+{% from "_fields.html" import render_fields %}
+{% from "_quota.html" import quota_pies %}
+{% block title %}Nueva máquina · Hangar{% endblock %}
+{% set kind_help = {
+  "kvm": "Máquina virtual completa: desde una ISO, una imagen cloud o clonando otra.",
+  "lxc": "Contenedor de sistema: un Linux entero, ligero y rápido de crear.",
+  "docker": "Contenedor de aplicación a partir de una imagen de Docker.",
+  "openstack": "Instancia en la nube de OpenStack (clouds.yaml), como crear-vm-op.sh.",
+} %}
+{% block content %}
+
+<nav class="crumbs" aria-label="Estás en"><a href="/">Máquinas</a>{{ icon("chevron-right") }}<span>Nueva</span></nav>
+<div class="page-head">
+  <div>
+    <h1 class="page-title">Nueva máquina</h1>
+    <p class="page-sub">Elige el tipo y rellena lo imprescindible; lo demás se puede cambiar después.</p>
+  </div>
+</div>
+
+<nav class="kind-tabs" aria-label="Tipo de máquina">
+  {% for k, d in drivers.items() %}
+  <a href="/new/{{ k }}{{ ('?module=' ~ (module | urlencode)) if module }}" class="kind-tab {{ 'active' if kind == k }}">
+    <strong><span class="badge {{ k }}">{{ d.label }}</span></strong>
+    <span>{{ kind_help.get(k, "") }}</span>
+  </a>
+  {% endfor %}
+  {% if "openstack" not in drivers %}
+  <a href="/status#openstack" class="kind-tab setup">
+    <strong><span class="badge openstack">OpenStack</span></strong>
+    <span>¿Usas la nube del instituto? Cómo activarlo para crear y borrar instancias desde aquí.</span>
+  </a>
+  {% endif %}
+</nav>
+
+{% if error %}<div class="alert error">{{ icon("alert") }}<span>{{ error }}</span></div>{% endif %}
+
+{% if quota %}
+<section class="card quota-card">
+  <h2>{{ icon("cpu") }}Cuota de tu proyecto</h2>
+  {{ quota_pies(quota) }}
+  {% if quota.instances[1] > 0 and quota.instances[0] >= quota.instances[1] %}
+  <div class="alert error">{{ icon("alert") }}<span>Has llegado al máximo de instancias: borra alguna antes de crear otra.</span></div>
+  {% endif %}
+</section>
+{% endif %}
+
+{% if fields %}
+<form class="card edit-form" method="post" action="/new/{{ kind }}" id="new-machine-form" data-kind="{{ kind }}">
+  {# Los campos, agrupados en bloques; los que no estén en ninguno van a «Otras opciones» #}
+  {% set blocks = {
+    "kvm": [("Lo básico", "server", ["name", "origin", "cloud_init", "osinfo"]),
+            ("Recursos", "cpu", ["vcpus", "memory_mib", "disks"])],
+    "lxc": [("Lo básico", "server", ["name", "image"]),
+            ("Recursos", "cpu", ["cpuset", "memory_mib"]),
+            ("Red", "network", ["bridge"]),
+            ("Arranque", "power", ["autostart", "start"])],
+    "docker": [("Lo básico", "server", ["name", "image", "command"]),
+               ("Recursos", "cpu", ["cpus", "memory_mib"]),
+               ("Red y datos", "network", ["network", "ports", "volumes", "env"]),
+               ("Arranque", "power", ["restart", "start"])],
+    "openstack": [("Lo básico", "server", ["name", "image", "flavor", "volume_size"]),
+                  ("Red y acceso", "network", ["network", "floating_ip", "security_groups", "keypair"]),
+                  ("Cloud-init", "note", ["cloud_init_template", "cloud_init", "fix_hostname"])],
+  }.get(kind, []) %}
+  {% set placed = [] %}
+  {% for title, block_icon, keys in blocks %}
+  {% set group = fields | selectattr("key", "in", keys) | list %}
+  {% if group %}
+  <fieldset class="form-block">
+    <legend>{{ icon(block_icon) }}{{ title }}</legend>
+    {{ render_fields(group) }}
+  </fieldset>
+  {% set _ = placed.extend(keys) %}
+  {% endif %}
+  {% endfor %}
+  {% set others = fields | rejectattr("key", "in", placed) | list %}
+  {% if others %}
+  <fieldset class="form-block">
+    <legend>{{ icon("settings") }}Otras opciones</legend>
+    {{ render_fields(others) }}
+  </fieldset>
+  {% endif %}
+  {% if kind == "kvm" %}
+  <fieldset class="form-block">
+    <legend>{{ icon("network") }}Red</legend>
+    <div class="field network-editor" data-field="networks">
+        <div id="network-rows" class="network-rows"></div>
+      <div class="network-actions">
+        <button class="btn small" type="button" id="add-network">{{ icon("plus") }} Añadir red</button>
+        <button class="btn small ghost" type="button" id="new-network">Crear una red nueva…</button>
+      </div>
+      <small class="muted">La primera es la principal. Si quitas todas, la máquina se crea sin red.</small>
+      <input type="hidden" name="networks" id="networks-json">
+    </div>
+  </fieldset>
+  {% endif %}
+  <fieldset class="form-block">
+    <legend>{{ icon("note") }}Organización</legend>
+    <div class="field">
+      <label for="f-module">Módulo</label>
+      <select id="f-module" name="module">
+        <option value="">— Sin módulo —</option>
+        {% for k, label in modules.items() %}<option value="{{ k }}" {{ "selected" if module == k }}>{{ k }} · {{ label }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="f-description">Descripción <span class="muted">(opcional)</span></label>
+      <input id="f-description" name="description" value="{{ description }}" placeholder="Para qué sirve esta máquina">
+    </div>
+  </fieldset>
+  <div class="form-foot">
+    <button class="btn primary">{{ icon("plus") }} Crear {{ drivers[kind].label }}</button>
+    <a class="btn ghost" href="/">Cancelar</a>
+  </div>
+</form>
+
+{% if kind == "kvm" %}
+<section class="card edit-form network-create" id="network-create" hidden>
+  <h2>{{ icon("network") }}Crear red de libvirt</h2>
+  <div class="field-row">
+    <div class="field">
+      <label for="net-name">Nombre</label>
+      <input id="net-name" placeholder="red-nueva">
+    </div>
+    <div class="field">
+      <label for="net-mode">Modo</label>
+      <select id="net-mode">
+        <option value="nat">NAT (salida a Internet)</option>
+        <option value="isolated">Aislada</option>
+      </select>
+    </div>
+  </div>
+  <div class="field">
+    <label for="net-address">Dirección del host / máscara</label>
+    <input id="net-address" placeholder="10.30.0.1/24">
+    <small class="muted">La IP del host dentro de la red, con su prefijo. Ej. 10.30.0.1/24.</small>
+  </div>
+  <label class="checkbox"><input type="checkbox" id="net-dhcp" checked> Repartir IP por DHCP</label>
+  <label class="checkbox"><input type="checkbox" id="net-autostart"> Arrancar con el host</label>
+  <div class="form-foot">
+    <button class="btn primary" type="button" id="net-create-submit">Crear red</button>
+    <button class="btn ghost" type="button" id="net-create-cancel">Cancelar</button>
+  </div>
+  <div class="alert error" id="net-create-error" hidden></div>
+</section>
+
+<script type="application/json" id="network-options">{{ network_options | tojson }}</script>
+<script type="application/json" id="network-default">{{ default_network | tojson }}</script>
+<script type="application/json" id="network-initial">{{ initial_networks | tojson }}</script>
+{% endif %}
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+{% if fields and kind == "kvm" %}<script src="{{ static('new-networks.js') }}"></script>{% endif %}
+{% endblock %}

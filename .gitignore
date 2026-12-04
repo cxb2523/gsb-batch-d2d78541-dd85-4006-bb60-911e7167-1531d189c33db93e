@@ -1,0 +1,22 @@
+build
+dist
+/media
+/data
+node_modules
+.DS_Store
+.history
+.env
+.env.development.local
+.next
+.vercel
+amerta-publish/
+public/*
+!public/assets/
+dump/
+docs/
+*.zip
+_test
+package-lock.json
+
+# TypeScript incremental build cache
+*.tsbuildinfo
